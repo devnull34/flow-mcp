@@ -249,7 +249,10 @@ key → Save key**. It's checked with Google before it's saved, and stored only 
   language setting is never changed, and prompts can be written in any language.
 - Environment variables: `GEMINI_API_KEY`, `FLOW_MCP_PORT` (8787), `FLOW_MCP_OUTPUT`,
   `FLOW_MCP_HOME`, `FLOW_MCP_CDP_PORT` (9333), `FLOW_MCP_CHROME`, `FLOW_MCP_PAUSE_MIN_S`,
-  `FLOW_MCP_PAUSE_MAX_S`.
+  `FLOW_MCP_PAUSE_MAX_S`, `FLOW_MCP_REMOTE_CHROME`, `FLOW_MCP_REMOTE_DOWNLOADS`.
+- Chrome on another computer (its CDP port tunnelled to this one): finished downloads are copied back over the same
+  connection. This is detected when the two computers run different systems; set `FLOW_MCP_REMOTE_CHROME=1` when they
+  run the same one. `FLOW_MCP_REMOTE_DOWNLOADS` is the folder used on that computer (`/tmp/flow-mcp-downloads`).
 
 ## If something goes wrong
 

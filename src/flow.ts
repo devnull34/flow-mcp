@@ -2,7 +2,8 @@ import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, 
 import { homedir, tmpdir } from "node:os";
 import { basename, extname, join } from "node:path";
 import type { Locator, Page } from "playwright-core";
-import { HOME_DIR, getFlowPage, inEnglish } from "./chrome.js";
+import { HOME_DIR, chromeUserAgent, getFlowPage, inEnglish } from "./chrome.js";
+import { fetchRemoteDownload, isRemoteChrome, remoteDownloadsNow, watchRemoteDownloads } from "./remote-download.js";
 import type { Job } from "./queue.js";
 import { extractZip } from "./platform.js";
 
@@ -852,10 +853,13 @@ function tileByIdOrTitle(page: Page, id: string, title?: string): TileResolver {
 
 const DOWNLOAD_DIR = join(HOME_DIR, "downloads");
 let downloadsReady = false;
+let remoteChrome = false; // Chrome runs on another computer: its files come back over CDP (remote-download.ts)
 
 // Playwright keeps a download in a per-connection temp file it can delete from under us; pointing Chrome itself at a
 // directory we own makes the bytes ours the moment they land.
 async function useOwnDownloadDir(page: Page): Promise<void> {
+  remoteChrome = isRemoteChrome(await chromeUserAgent().catch(() => ""));
+  if (remoteChrome) return watchRemoteDownloads();
   // Setting this once per process was not enough: another CDP client attaching resets it browser-wide, and Chrome
   // quietly goes back to ~/Downloads. Every file we "could not download" tonight was sitting there the whole time,
   // so this is re-asserted before every single download rather than cached behind a flag.
@@ -870,6 +874,7 @@ const SYSTEM_DOWNLOADS = join(homedir(), "Downloads");
 
 // Everything already sitting in either folder, so a new arrival can be told apart from what was there before.
 function downloadsNow(): Set<string> {
+  if (remoteChrome) return new Set(remoteDownloadsNow());
   const seen = new Set<string>();
   for (const dir of [DOWNLOAD_DIR, SYSTEM_DOWNLOADS]) if (existsSync(dir)) for (const f of readdirSync(dir)) seen.add(`${dir}/${f}`);
   return seen;
@@ -877,6 +882,7 @@ function downloadsNow(): Set<string> {
 
 // Waits for a file to finish arriving in our download directory and returns it.
 async function waitForDownloadedFile(page: Page, before: Set<string>, timeoutMs: number): Promise<string> {
+  if (remoteChrome) return fetchRemoteDownload(page, before, DOWNLOAD_DIR, timeoutMs);
   const deadline = Date.now() + timeoutMs;
   let stable: { path: string; size: number } | undefined;
   while (Date.now() < deadline) {

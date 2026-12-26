@@ -41,6 +41,12 @@ async function cdpUp(): Promise<boolean> {
   }
 }
 
+// The user agent of the Chrome behind the CDP port, which names the system it runs on.
+export async function chromeUserAgent(): Promise<string> {
+  const res = await fetch(`${CDP_URL}/json/version`, { signal: AbortSignal.timeout(5000) });
+  return ((await res.json()) as { "User-Agent"?: string })["User-Agent"] ?? "";
+}
+
 // Real Chrome with a dedicated profile: Google sign-in works normally and the
 // session persists, while the user's everyday profile is never touched.
 export function chromeExecutable(): string {

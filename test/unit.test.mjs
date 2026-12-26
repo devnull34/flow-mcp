@@ -13,6 +13,7 @@ after(() => rmSync(scratch, { recursive: true, force: true }));
 
 const { inEnglish } = await import("../dist/chrome.js");
 const { CLASSIC_ASPECTS, IMAGE_ASPECTS, QUOTE_LINK, extensionOf, matchScenes, newestNanoBanana } = await import("../dist/flow.js");
+const { isRemoteChrome } = await import("../dist/remote-download.js");
 const { alignText } = await import("../dist/captions.js");
 const { LocalCore, shapes } = await import("../dist/core.js");
 const { z } = await import("zod");
@@ -23,6 +24,23 @@ describe("inEnglish", () => {
   });
   test("replaces another language", () => {
     assert.equal(inEnglish("https://flow.google.com/?hl=es"), "https://flow.google.com/?hl=en");
+  });
+});
+
+describe("isRemoteChrome", () => {
+  const linux = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 HeadlessChrome/143.0.0.0 Safari/537.36";
+  const windows = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/143.0.0.0 Safari/537.36";
+  test("a Chrome on another system is remote, one on the same system is not", () => {
+    assert.equal(isRemoteChrome(linux, "win32", undefined), true);
+    assert.equal(isRemoteChrome(windows, "win32", undefined), false);
+    assert.equal(isRemoteChrome(linux, "linux", undefined), false);
+  });
+  test("an unreadable user agent counts as local", () => {
+    assert.equal(isRemoteChrome("", "win32", undefined), false);
+  });
+  test("FLOW_MCP_REMOTE_CHROME settles it either way", () => {
+    assert.equal(isRemoteChrome(linux, "linux", "1"), true);
+    assert.equal(isRemoteChrome(linux, "win32", "0"), false);
   });
 });
 
