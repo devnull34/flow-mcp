@@ -299,7 +299,7 @@ export const shapes = {
   caption_setup: {},
   agent: {
     project: z.string().min(1).describe("Folder name for the downloaded images."),
-    scenes: z.array(z.string().min(1)).min(1).max(50).describe("One image description per scene, in order."),
+    scenes: z.array(z.string().min(1)).min(1).max(20).describe("One image description per scene, in order (Flow's Agent caps batches at 20)."),
     aspect_ratio: z.enum(IMAGE_ASPECTS).default("16:9").describe("Any of Flow's 14 image shapes: 21:9, 16:9, 4:3, 3:2, 5:4, 4:1, 8:1, 9:16, 3:4, 2:3, 4:5, 1:4, 1:8, 1:1."),
     download_quality: z.enum(["original", "upscaled"]).optional(),
     references: z

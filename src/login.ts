@@ -2,6 +2,7 @@
 // One-time setup: opens the dedicated Chrome profile on Flow so the user can sign in by hand.
 import { getFlowPage, PROFILE_DIR } from "./chrome.js";
 
+process.env.FLOW_MCP_HEADED = "1";
 const page = await getFlowPage();
 await page.bringToFront();
 console.log(`Chrome is open on ${page.url()}`);

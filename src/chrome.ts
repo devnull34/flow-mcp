@@ -52,17 +52,16 @@ export function chromeExecutable(): string {
 async function launchChrome(): Promise<void> {
   const chromePath = chromeExecutable();
   mkdirSync(PROFILE_DIR, { recursive: true });
-  const child = spawn(
-    chromePath,
-    [
-      `--user-data-dir=${PROFILE_DIR}`,
-      `--remote-debugging-port=${CDP_PORT}`,
-      "--no-first-run",
-      "--no-default-browser-check",
-      inEnglish(FLOW_URL),
-    ],
-    { detached: true, stdio: "ignore" },
-  );
+  const headed = process.env.FLOW_MCP_HEADED === "1" || process.env.FLOW_MCP_HEADLESS === "0";
+  const args = [
+    `--user-data-dir=${PROFILE_DIR}`,
+    `--remote-debugging-port=${CDP_PORT}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    ...(headed ? [] : ["--headless=new", "--window-size=1280,900"]),
+    inEnglish(FLOW_URL),
+  ];
+  const child = spawn(chromePath, args, { detached: true, stdio: "ignore" });
   child.unref();
   for (let i = 0; i < 40; i++) {
     if (await cdpUp()) return;

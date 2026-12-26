@@ -31,11 +31,15 @@ export async function getFlowState(detailed = false): Promise<FlowState> {
   const inProject = /\/project\//.test(url);
   const state: FlowState = { url, signedIn, inProject };
   if (!signedIn) state.hint = "Not signed in. Run `npm run login` and sign in to Google in the Flow Chrome window.";
-  else if (!inProject) state.hint = "Signed in, but no project is open. Open or create a project in the Flow Chrome window.";
-  else if (detailed) {
-    state.plan = await page.getByRole("button", { name: "Account details" }).innerText().then((t) => t.trim().split("\n")[0], () => undefined);
-    state.credits_remaining = await readCredits(page).catch(() => undefined);
-    state.composer = await settingsTrigger(page).innerText().then((t) => t.replace(/\s+/g, " ").trim(), () => undefined);
+  else {
+    if (!inProject) state.hint = "Signed in, but no project is open. Open or create a project in the Flow Chrome window.";
+    if (detailed) {
+      state.plan = await page.getByRole("button", { name: "Account details" }).innerText({ timeout: 2000 }).then((t) => t.trim().split("\n")[0], () => undefined);
+      state.credits_remaining = await readCredits(page).catch(() => undefined);
+      if (inProject) {
+        state.composer = await settingsTrigger(page).innerText({ timeout: 2000 }).then((t) => t.replace(/\s+/g, " ").trim(), () => undefined);
+      }
+    }
   }
   return state;
 }
@@ -192,7 +196,9 @@ async function closeAgentSettings(page: Page): Promise<void> {
 async function readCredits(page: Page): Promise<number | undefined> {
   await dismissOverlays(page);
   await scrollToTop(page);
-  await page.getByRole("button", { name: "Account details" }).click({ timeout: 5000 });
+  const detailsBtn = page.getByRole("button", { name: "Account details" });
+  const btn = (await detailsBtn.count().catch(() => 0)) ? detailsBtn : page.locator(".header-user-button").first();
+  await btn.click({ timeout: 5000 });
   const link = page.getByRole("link", { name: /Google Flow credits/ });
   try {
     await link.waitFor({ state: "visible", timeout: 5000 });
@@ -210,11 +216,14 @@ const settingsTrigger = (page: Page) => page.getByRole("button", { name: "Settin
 // serves signed /asb/ links with no uuid, so the attribute comes first and the URL is only a fallback.
 // Video tiles at rest expose neither, and their signed thumbnail URL is re-signed over time - using it as a handle
 // made old tiles look new. Titles are stable, so an id-less tile is identified by its title instead.
+// Not so for image tiles and failed tiles: without an image their label is still the prompt, so a retry of the same
+// prompt would carry the same "title:" handle as the earlier attempt and be skipped as pre-existing. They get no id.
 const TILE_ID_JS = `(tile) => {
   if (tile.querySelector("flow-collection-tile")) return undefined;
   const media = tile.querySelector("img[data-media-id], video[data-media-id], img[src], video[src]");
   const id = media && (media.getAttribute("data-media-id") || media.getAttribute("src")?.match(/[0-9a-f]{8}-[0-9a-f-]{27}/)?.[0]);
   if (id) return id;
+  if (tile.querySelector("flow-image-tile, flow-error-tile, .error-message-text")) return undefined;
   const title = tile.getAttribute("aria-label");
   return title ? "title:" + title : undefined;
 }`;
@@ -251,17 +260,20 @@ const mediaTile = (page: Page, id: string) =>
 
 // A failed generation becomes a <flow-error-tile> ("Failed ... You have not been charged") with Flow's own Retry
 // button. Old failures can sit anywhere in the grid, so only error tiles above the first already-known tile count.
-export async function newErrorTiles(page: Page, known: Iterable<string>): Promise<number> {
-  return page.evaluate(([ids, js]: [string[], string]) => {
+// Failed tiles have no id of their own (see TILE_ID_JS), so pass the count taken before the job as `baseline` to
+// leave out old failures that sit above the first known tile.
+const ERROR_TILE = "flow-error-tile, .error-message-text";
+export async function newErrorTiles(page: Page, known: Iterable<string>, baseline = 0): Promise<number> {
+  return page.evaluate(([ids, js, sel]: [string[], string, string]) => {
     const seen = new Set(ids);
     let errors = 0;
     for (const tile of document.querySelectorAll("flow-grid-tile-container")) {
       const id = (eval(js) as (t: Element) => string | undefined)(tile);
       if (id && seen.has(id)) break;
-      if (tile.querySelector("flow-error-tile")) errors++;
+      if (tile.querySelector(sel)) errors++;
     }
     return errors;
-  }, [[...known], TILE_ID_JS] as [string[], string]);
+  }, [[...known], TILE_ID_JS, ERROR_TILE] as [string[], string, string]).then((n) => Math.max(0, n - baseline));
 }
 
 // Flow says WHY on the tile (".error-message-text"): a busy server, or a policy refusal such as "This prompt might
@@ -269,7 +281,7 @@ export async function newErrorTiles(page: Page, known: Iterable<string>): Promis
 // retried and the user must see Flow's own words, not a generic "failed".
 async function errorReason(page: Page): Promise<string> {
   return page
-    .locator("flow-grid-tile-container flow-error-tile")
+    .locator(`flow-grid-tile-container :is(${ERROR_TILE})`)
     .first()
     .evaluate((el) => ((el.querySelector(".error-message-text") as HTMLElement | null)?.innerText || (el as HTMLElement).innerText).replace(/\s+/g, " ").trim())
     .catch(() => "");
@@ -281,27 +293,81 @@ const POLICY = /polic|violat|prominent|safety|not allowed|guideline/i;
 async function retryErrorTile(page: Page, tile: Locator): Promise<boolean> {
   await hoverTile(page, tile);
   const retry = tile.getByRole("button", { name: "Retry" });
-  if (!(await retry.isVisible({ timeout: 2000 }).catch(() => false))) return false;
+  if (!(await visibleWithin(retry, 2000))) return false;
   await retry.click({ timeout: 10_000 });
   await pause(page, 1500);
   await scrollToTop(page);
   return true;
 }
 
+// Failed tiles above the first known tile, over the whole virtualised grid. They have no id, so each is told apart by
+// its place in the scrolled page (the grid is walked in overlapping steps and would otherwise count some twice).
+async function countErrorTiles(page: Page, known: string[]): Promise<{ errors: number; reachedKnown: boolean }> {
+  const places = new Set<string>();
+  let reachedKnown = false;
+  await scrollToTop(page);
+  for (let step = 0; step < 200 && !reachedKnown; step++) {
+    const view = await page.evaluate(([ids, js, sel]: [string[], string, string]) => {
+      const seen = new Set(ids);
+      const idOf = eval(js) as (t: Element) => string | undefined;
+      const scrolled = document.querySelector(".page-container")?.scrollTop ?? 0;
+      const errors: string[] = [];
+      for (const tile of document.querySelectorAll("flow-grid-tile-container")) {
+        const id = idOf(tile);
+        const name = tile.getAttribute("aria-label");
+        if ((id && seen.has(id)) || (name && seen.has(name))) return { errors, known: true };
+        if (!tile.querySelector(sel)) continue;
+        const r = tile.getBoundingClientRect();
+        errors.push(`${Math.round(r.left)},${Math.round(r.top + scrolled)}`);
+      }
+      return { errors, known: false };
+    }, [known, TILE_ID_JS, ERROR_TILE] as [string[], string, string]);
+    for (const place of view.errors) places.add(place);
+    reachedKnown = view.known;
+    if (reachedKnown) break;
+    const moved = await page.evaluate(() => {
+      const el = document.querySelector(".page-container");
+      if (!el) return false;
+      const top = el.scrollTop;
+      el.scrollTop = top + el.clientHeight * 0.8;
+      return el.scrollTop > top;
+    });
+    if (!moved) reachedKnown = true;
+    await pause(page, 400);
+  }
+  await scrollToTop(page);
+  return { errors: places.size, reachedKnown };
+}
+
 // Big batches put more new tiles in the grid than Flow renders at once, so this walks down from the top, pressing
 // Retry on every failed tile it meets, until it reaches a tile that existed before the job (or the end of the grid).
 // Agent-mode failures offer no Retry button; the walk then stops and reports what it counted.
+// `baseline` is the number of failed tiles already above the first known one before the job (countErrorTiles): they
+// look just like new ones, so they are neither counted nor retried. A dry run only counts.
 export async function retryNewErrorTiles(
   page: Page,
   known: Iterable<string>,
   dryRun = false,
+  baseline = 0,
 ): Promise<{ errors: number; reachedKnown: boolean; retried: number }> {
   const ids = [...known];
+  if (dryRun) {
+    const count = await countErrorTiles(page, ids);
+    return { errors: Math.max(0, count.errors - baseline), reachedKnown: count.reachedKnown, retried: 0 };
+  }
   let errors = 0;
   let retried = 0;
   let reachedKnown = false;
   let retryable = true;
   for (let pass = 0; pass < 80; pass++) {
+    // New tiles land on top, so once only `baseline` failures are left they are the old ones.
+    if (baseline) {
+      const count = await countErrorTiles(page, ids);
+      if (count.errors <= baseline) {
+        reachedKnown = count.reachedKnown;
+        break;
+      }
+    }
     await scrollToTop(page);
     let found = false;
     for (let step = 0; step < 60 && !found && !reachedKnown; step++) {
@@ -319,7 +385,6 @@ export async function retryNewErrorTiles(
       else if (state === "error") {
         found = true;
         errors++;
-        if (dryRun) break;
         retryable = await retryErrorTile(page, page.locator("flow-grid-tile-container:has(flow-error-tile)").first());
         if (!retryable) break;
         retried++;
@@ -336,7 +401,7 @@ export async function retryNewErrorTiles(
       }
     }
     // A successful Retry reshuffles the grid (the new render jumps to the top), so the walk starts again.
-    if (!found || dryRun || !retryable) break;
+    if (!found || !retryable) break;
   }
   await scrollToTop(page);
   return { errors, reachedKnown, retried };
@@ -352,7 +417,7 @@ type MediaKind = "image" | "video";
 // - a tile still rendering ("NN%").
 export async function freshMedia(page: Page, before: string[], kind?: MediaKind): Promise<string[]> {
   const tiles = await page.evaluate(
-    (js) => {
+    ([js, sel]: [string, string]) => {
       const idOf = eval(js) as (t: Element) => string | undefined;
       return [...document.querySelectorAll("flow-grid-tile-container")].map((t) => ({
         id: idOf(t),
@@ -365,12 +430,17 @@ export async function freshMedia(page: Page, before: string[], kind?: MediaKind)
         // user's clip. A video without its thumbnail counts as busy.
         busy:
           /\d+%/.test((t as HTMLElement).innerText) ||
-          (!!t.querySelector("flow-video-tile") && !t.querySelector('img[alt="Generated video thumbnail"], video')),
+          (!!t.querySelector("flow-video-tile") && !t.querySelector('img[alt="Generated video thumbnail"], video')) ||
+          // Likewise an image tile with no image yet is still rendering (or failed, see below), never a result.
+          (!!t.querySelector("flow-image-tile") && !t.querySelector("img[data-media-id], img[src]")),
+        failed: !!t.querySelector(sel),
       }));
     },
-    TILE_ID_JS,
+    [TILE_ID_JS, ERROR_TILE] as [string, string],
   );
-  const ours = tiles.filter((t) => t.id && !before.includes(t.id) && !t.label.startsWith("fm-") && !t.busy && (!kind || t.kind === kind));
+  const ours = tiles.filter(
+    (t) => t.id && !before.includes(t.id) && !t.label.startsWith("fm-") && !t.busy && !t.failed && (!kind || t.kind === kind),
+  );
   return [...new Set(ours.map((t) => t.id!))];
 }
 
@@ -379,6 +449,8 @@ async function waitForNewMedia(page: Page, before: string[], count: number, time
   let retriesLeft = job?.params.retries ?? 1;
   let failures = 0;
   let seen = "";
+  // Failures already above the first known tile (e.g. an earlier attempt at this same prompt) are not this job's.
+  const oldErrors = await newErrorTiles(page, before);
   while (Date.now() < deadline) {
     await pause(page, 2000);
     const fresh = await freshMedia(page, before, kind);
@@ -397,7 +469,7 @@ async function waitForNewMedia(page: Page, before: string[], count: number, time
       [...document.querySelectorAll("flow-grid-tile-container")].slice(0, 8).map((t) => (t as HTMLElement).innerText.match(/\d+%/)?.[0]).filter(Boolean),
     );
     if (job) job.progress = progress.join(", ") || undefined;
-    const errors = progress.length ? 0 : await newErrorTiles(page, before);
+    const errors = progress.length ? 0 : await newErrorTiles(page, before, oldErrors);
     if (!errors) continue;
     failures += errors;
     const reason = await errorReason(page);
@@ -829,21 +901,71 @@ async function waitForDownloadedFile(page: Page, before: Set<string>, timeoutMs:
   throw new Error("Flow started the download but no file arrived in either the tool's folder or ~/Downloads.");
 }
 
+// The band of the viewport no fixed bar covers. Flow's header sits over the top of the grid and its floating composer
+// (prompt box) over the bottom, so a point aimed under either never reaches the tile: More options / right-click
+// missed there and the download failed with "Flow's tile menu did not open."
+async function clearBand(page: Page): Promise<{ top: number; bottom: number; width: number } | null> {
+  const view = page.viewportSize();
+  if (!view) return null;
+  let top = 72, bottom = view.height - 140;
+  const composer = await page.locator("flow-project-page flow-prompt-box").first().boundingBox().catch(() => null);
+  if (composer && composer.y > view.height / 2) bottom = Math.min(bottom, composer.y - 8);
+  if (bottom - top < 80) (top = 0), (bottom = view.height);
+  return { top, bottom, width: view.width };
+}
+
+// A point inside `box` that is on screen and clear of the header and composer, or null when none of it is.
+async function clearPointIn(page: Page, box: { x: number; y: number; width: number; height: number }): Promise<{ x: number; y: number; left: number; top: number } | null> {
+  const band = await clearBand(page);
+  const left = Math.max(box.x, 0), right = band ? Math.min(box.x + box.width, band.width) : box.x + box.width;
+  const top = Math.max(box.y, band?.top ?? 0), bottom = band ? Math.min(box.y + box.height, band.bottom) : box.y + box.height;
+  if (right - left < 4 || bottom - top < 4) return null;
+  return { x: (left + right) / 2, y: (top + bottom) / 2, left, top };
+}
+
+// Escape any open menu and click away invisible backdrops: a stray `.cdk-overlay-backdrop` or a popover left open by
+// an earlier step swallows the click on More options (or the right-click on the tile).
+async function dismissTileMenus(page: Page): Promise<void> {
+  if (await page.locator('[role="menuitem"], [role="menu"]').first().isVisible().catch(() => false)) {
+    await page.keyboard.press("Escape").catch(() => {});
+    await pause(page, 300);
+  }
+  await clearBackdrops(page);
+}
+
 // Flow reveals a tile's controls on a genuine pointer move, so the mouse is driven to the tile itself.
 async function hoverTile(page: Page, tile: Locator, settleMs = 900): Promise<void> {
+  await clearBackdrops(page);
   // Centre the tile: scrolled only "into view" it can sit at the bottom edge under the prompt box and the agent's reply
   // card, so the pointer lands on those and the tile's buttons never show (a 22-image batch stopped on image 11 that
   // way, 2026-12-16).
-  await tile.evaluate((el) => el.scrollIntoView({ block: "center", inline: "nearest" })).catch(() => tile.scrollIntoViewIfNeeded());
+  await tile.evaluate((el) => el.scrollIntoView({ block: "center", inline: "center" })).catch(() => tile.scrollIntoViewIfNeeded().catch(() => {}));
   await pause(page, 250);
   const box = await tile.boundingBox();
+  const view = page.viewportSize();
   if (box) {
-    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-    await pause(page, settleMs);
+    // Aim at the part of the tile that is on screen and clear of the top and bottom bars; failing that, whatever
+    // part of it is on screen at all.
+    let point = await clearPointIn(page, box);
+    if (!point) {
+      const left = Math.max(box.x, 0), top = Math.max(box.y, 0);
+      const right = view ? Math.min(box.x + box.width, view.width) : box.x + box.width;
+      const bottom = view ? Math.min(box.y + box.height, view.height) : box.y + box.height;
+      point = { x: (left + right) / 2, y: (top + bottom) / 2, left, top };
+    }
+    // Approach from just outside the tile: a move to where the pointer already sits fires no mouseover, so a retry
+    // on the same tile would otherwise never re-reveal its toolbar.
+    await page.mouse.move(Math.max(point.left - 5, 0), Math.max(point.top - 5, 0));
+    await page.mouse.move(point.x, point.y, { steps: 5 });
   } else {
     await tile.hover();
-    await pause(page, settleMs);
   }
+  await pause(page, settleMs);
+}
+
+// Playwright's isVisible() ignores its `timeout` and answers at once; this actually waits for the element.
+function visibleWithin(locator: Locator, timeout: number): Promise<boolean> {
+  return locator.waitFor({ state: "visible", timeout }).then(() => true, () => false);
 }
 
 // Chrome's "allowAndName" writes each download under a bare id with NO extension, so there is nothing to copy from
@@ -926,35 +1048,67 @@ async function ensureCollection(page: Page, name: string): Promise<Locator> {
 
 const isSelected = (tile: Locator) => tile.locator(".selected").count().then((n) => n > 0, () => false);
 
-async function selectClick(page: Page, tile: Locator): Promise<void> {
-  await tile.scrollIntoViewIfNeeded().catch(() => {});
+async function selectClick(page: Page, tile: Locator): Promise<boolean> {
+  // Position the tile's click point near y ≈ 200 so it stays clear of overlays/prompt box near the bottom.
+  await tile
+    .evaluate((el) => {
+      const container = document.querySelector(".page-container");
+      const r = el.getBoundingClientRect();
+      const targetY = r.top + r.height * 0.4;
+      if (container) container.scrollTop += targetY - 200;
+      else window.scrollBy(0, targetY - 200);
+    })
+    .catch(() => {});
+  await pause(page, 120);
   const box = await tile.boundingBox();
-  if (!box) return;
+  if (!box) return false;
   // Upper middle of the tile: clear of the hover buttons in the corners and the title along the bottom.
-  await page.mouse.move(box.x + box.width / 2, box.y + box.height * 0.4);
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height * 0.4;
+  const uncovered = await tile
+    .evaluate((el, [px, py]) => {
+      const top = document.elementFromPoint(px, py);
+      return !!top && (top === el || el.contains(top));
+    }, [x, y] as const)
+    .catch(() => false);
+  if (!uncovered) return false;
+  await page.mouse.move(x, y);
   await pause(page, 120);
   await page.keyboard.down(SELECT_KEY);
-  await page.mouse.down();
-  await page.mouse.up();
-  await page.keyboard.up(SELECT_KEY);
+  try {
+    await page.mouse.down();
+    await page.mouse.up();
+  } finally {
+    await page.keyboard.up(SELECT_KEY);
+  }
   await pause(page, 220);
+  return true;
 }
 
 // Selects exactly these tiles (anything selected before is let go first) and returns the last one selected, which is
-// on screen and becomes the drag handle.
-async function selectTiles(page: Page, ids: string[]): Promise<string | undefined> {
+// on screen and becomes the drag handle. Tiles it could not select are an error only on the `lastAttempt`; before that
+// the caller moves what was selected and comes back for the rest (undefined = nothing was selected).
+async function selectTiles(page: Page, ids: string[], lastAttempt: boolean): Promise<string | undefined> {
   for (const tile of await page.locator("flow-grid-tile-container:has(.selected)").all()) {
     const id = await tile.evaluate((t, js) => (eval(js) as (t: Element) => string | undefined)(t), TILE_ID_JS).catch(() => undefined);
     if (!id || !ids.includes(id)) await selectClick(page, tile);
   }
   await scrollToTop(page);
   const left = new Set(ids);
+  const attempts = new Map<string, number>();
+  const deadline = Date.now() + 90_000;
   let last: string | undefined;
-  for (let step = 0; step < 200 && left.size; step++) {
+  for (let step = 0; step < 200 && left.size && Date.now() < deadline; step++) {
     for (const id of [...left]) {
+      if (Date.now() >= deadline) break;
+      const tries = attempts.get(id) ?? 0;
+      if (tries >= 2) continue;
       const tile = mediaTile(page, id);
       if (!(await tile.count())) continue;
-      if (!(await isSelected(tile))) await selectClick(page, tile);
+      if (!(await isSelected(tile))) {
+        const clicked = await selectClick(page, tile);
+        if (clicked) attempts.set(id, tries + 1);
+      }
       if (await isSelected(tile)) {
         left.delete(id);
         last = id;
@@ -971,25 +1125,42 @@ async function selectTiles(page: Page, ids: string[]): Promise<string | undefine
     if (!moved) break;
     await pause(page, 700);
   }
+  if (left.size && lastAttempt) {
+    throw new CollectionError(`${left.size} of ${ids.length} image(s) could not be selected in Flow's grid (covered or unreachable).`);
+  }
   // The handle has to be on screen for the drag.
   if (last) await mediaTile(page, last).scrollIntoViewIfNeeded().catch(() => {});
   return last;
 }
 
 async function dragSelectionTo(page: Page, handle: string, entry: Locator): Promise<void> {
-  const tile = await mediaTile(page, handle).boundingBox();
+  const tileEl = mediaTile(page, handle);
+  await tileEl
+    .evaluate((el) => {
+      const container = document.querySelector(".page-container");
+      const r = el.getBoundingClientRect();
+      const targetY = r.top + r.height * 0.4;
+      if (container) container.scrollTop += targetY - 200;
+      else window.scrollBy(0, targetY - 200);
+    })
+    .catch(() => {});
+  await pause(page, 120);
+  const tile = await tileEl.boundingBox();
   const target = await entry.boundingBox();
   if (!tile || !target) throw new CollectionError("The images or the collection were not on screen for the drag.");
   const x = tile.x + tile.width / 2;
   const y = tile.y + tile.height * 0.4;
   await page.mouse.move(x, y);
   await page.keyboard.down(SELECT_KEY);
-  await page.mouse.down();
-  await page.mouse.move(x + 8, y + 8, { steps: 4 });
-  await page.mouse.move(target.x + target.width / 2, target.y + target.height / 2, { steps: 20 });
-  await pause(page, 500);
-  await page.mouse.up();
-  await page.keyboard.up(SELECT_KEY);
+  try {
+    await page.mouse.down();
+    await page.mouse.move(x + 8, y + 8, { steps: 4 });
+    await page.mouse.move(target.x + target.width / 2, target.y + target.height / 2, { steps: 20 });
+    await pause(page, 500);
+    await page.mouse.up();
+  } finally {
+    await page.keyboard.up(SELECT_KEY);
+  }
   await pause(page, 1500);
 }
 
@@ -1104,6 +1275,8 @@ export async function collectAndDownload(page: Page, job: Job | undefined, name:
 }
 
 async function collectAndDownloadOnce(page: Page, job: Job | undefined, name: string, wanted: { id: string; stem: string }[]): Promise<Map<string, string>> {
+  // Write the manifest before selecting so scene names survive if selection/drag fails.
+  writeManifest(name, wanted);
   const ids = wanted.map((w) => w.id);
   let inside = new Set<string>();
   // A collection made earlier in this batch may already hold some of them (they are no longer in All media then).
@@ -1112,15 +1285,16 @@ async function collectAndDownloadOnce(page: Page, job: Job | undefined, name: st
     await openCollection(page, name);
     inside = await idsInView(page);
   }
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const ATTEMPTS = 2;
+  for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
     const todo = ids.filter((id) => !inside.has(id));
     if (!todo.length) break;
     await ensureProjectGrid(page);
     const entry = await ensureCollection(page, name);
     if (job) step(job, `selecting ${todo.length} image(s) for the collection`);
-    const handle = await selectTiles(page, todo);
-    if (!handle) throw new CollectionError(`None of the ${todo.length} image(s) could be selected in Flow's grid.`);
-    if (job) step(job, `moving ${todo.length} image(s) into the collection "${name}"`);
+    const handle = await selectTiles(page, todo, attempt === ATTEMPTS - 1);
+    if (!handle) continue; // nothing selected this time; the last attempt throws instead
+    if (job) step(job, `moving the selected image(s) into the collection "${name}"`);
     await dragSelectionTo(page, handle, entry);
     await openCollection(page, name);
     // the collection page lists images moved in during this visit only after a fresh load (same cause as the ZIP)
@@ -1202,10 +1376,10 @@ async function renameTile(page: Page, tile: Locator, title: string): Promise<boo
   try {
     await hoverTile(page, tile);
     const more = tile.getByRole("button", { name: "More options" });
-    if (!(await more.isVisible({ timeout: 3000 }).catch(() => false))) return false;
+    if (!(await visibleWithin(more, 3000))) return false;
     await more.click();
     const rename = page.getByRole("menuitem", { name: "Rename", exact: true });
-    if (!(await rename.isVisible({ timeout: 4000 }).catch(() => false))) {
+    if (!(await visibleWithin(rename, 4000))) {
       await page.keyboard.press("Escape");
       return false;
     }
@@ -1234,11 +1408,42 @@ async function downloadTile(page: Page, target: Locator | TileResolver, targetSt
       // The toolbar's "More options" beats a right-click, which can land on the <video> and raise Chrome's own menu.
       await hoverTile(page, tile, 250);
       const more = tile.getByRole("button", { name: "More options" });
-      // isVisible() answers at once whatever timeout it is given, so wait for the button itself.
-      if (await more.waitFor({ state: "visible", timeout: 3000 }).then(() => true, () => false)) await more.click();
-      else await tile.click({ button: "right" });
+      // The toolbar can miss the first pointer move (tile still settling after a scroll): hover once more before
+      // giving up on it.
+      let hasMore = await visibleWithin(more, 3000);
+      if (!hasMore) {
+        await hoverTile(page, tile, 600);
+        hasMore = await visibleWithin(more, 3000);
+      }
       const download = page.getByRole("menuitem", { name: "Download", exact: true });
-      if (!(await download.isVisible({ timeout: 8000 }).catch(() => false))) {
+      const menuOpen = () => visibleWithin(page.getByRole("menuitem").first(), 4000);
+      let opened = false;
+      if (hasMore) opened = await more.click({ timeout: 5000 }).then(menuOpen, () => false);
+      // The click can be swallowed by a stray backdrop or land under the header/composer: clear overlays, re-centre
+      // and re-hover the tile, and press More options once more.
+      if (!opened) {
+        await dismissTileMenus(page);
+        await hoverTile(page, tile, 600);
+        if (await visibleWithin(more, 2000)) opened = await more.click({ timeout: 5000 }).then(menuOpen, () => false);
+      }
+      // Last resort: right-click on the visible media (img/video) inside the tile, at a point clear of the bars;
+      // failing that, right where hoverTile left the pointer.
+      if (!opened) {
+        await dismissTileMenus(page);
+        await hoverTile(page, tile, 250);
+        const media = tile.locator("img, video");
+        let point: { x: number; y: number } | null = null;
+        for (let i = 0, n = await media.count().catch(() => 0); i < n && !point; i++) {
+          const box = await media.nth(i).boundingBox().catch(() => null);
+          if (box && box.width > 8 && box.height > 8) point = await clearPointIn(page, box);
+        }
+        if (point) await page.mouse.click(point.x, point.y, { button: "right" });
+        else {
+          await page.mouse.down({ button: "right" });
+          await page.mouse.up({ button: "right" });
+        }
+      }
+      if (!(await visibleWithin(download, 8000))) {
         // Saying what Flow actually offered turns "locator timed out" into something that explains itself next time.
         const items = await page.locator('[role="menuitem"]').evaluateAll((ms) => ms.map((m) => (m.textContent ?? "").replace(/\s+/g, " ").trim()));
         throw new Error(items.length ? `Flow's tile menu has no Download item. It offered: ${items.join(" | ")}` : "Flow's tile menu did not open.");
@@ -1246,9 +1451,9 @@ async function downloadTile(page: Page, target: Locator | TileResolver, targetSt
       await download.click({ timeout: 10_000 });
       // Size submenu: "720p Original size" / "1K Original size", or the best upscale the plan allows.
       const original = page.getByRole("menuitem", { name: /original/i }).first();
-      if (await original.waitFor({ state: "visible", timeout: 3000 }).then(() => true, () => false)) {
+      if (await visibleWithin(original, 3000)) {
         const upscaled = page.locator('[role="menuitem"]:not([aria-disabled="true"]):not([disabled])').filter({ hasText: /upscaled/i }).first();
-        const wanted = quality === "upscaled" && (await upscaled.isVisible().catch(() => false)) ? upscaled : original;
+        const wanted = quality === "upscaled" && (await visibleWithin(upscaled, 1500)) ? upscaled : original;
         await wanted.click();
       }
       // Upscales are rendered on demand, so they can take minutes to appear.
@@ -1267,6 +1472,7 @@ async function downloadTile(page: Page, target: Locator | TileResolver, targetSt
     } catch (err) {
       lastError = err;
       await page.keyboard.press("Escape").catch(() => {});
+      await clearBackdrops(page);
       await pause(page, 2000);
     }
   }
@@ -2224,6 +2430,8 @@ async function agentRound(
   // Ids are unique per generation; titles are not (the agent reuses wording), so only id-less tiles fall back to a name.
   const before = new Set<string>(seenBefore.map((a) => a.id).filter((v): v is string => Boolean(v)));
   const beforeNames = new Set<string>(seenBefore.filter((a) => !a.id).map((a) => a.name));
+  // Failures from an earlier attempt can sit above the first known tile; they are not this round's.
+  const oldErrors = await countErrorTiles(page, [...before]).then((r) => r.errors, () => 0);
   await scrollToTop(page);
 
   const clear = page.getByRole("button", { name: "Clear prompt" });
@@ -2301,7 +2509,7 @@ async function agentRound(
   }
 
   step(job, "checking for failed tiles");
-  const failedTiles = await retryNewErrorTiles(page, before, true)
+  const failedTiles = await retryNewErrorTiles(page, before, true, oldErrors)
     .then((r) => r.errors)
     .catch(() => 0);
   const fresh = (await scanGrid(page)).filter((t) => t.id && !before.has(t.id) && !beforeNames.has(t.name) && t.kind === "image");
@@ -2495,6 +2703,30 @@ export async function runContinue(job: Job): Promise<string[]> {
   }
 }
 
+// Flow's agent refuses in words once the rolling 24-hour image cap is reached, e.g. "Nano Banana 3 only has 4 images
+// left in its 24-hour window (resets in about 5 hours)" or "... has no more images left in its 24-hour window".
+const NANO_BANANA_CAP =
+  /(Nano Banana(?:\s+(?:\d+(?:\.\d+)?|Pro|Lite))*)\s+(?:only\s+)?has\s+(\d+|no)\s+(?:more\s+)?images?\s+left\s+in\s+its\s+24.hour\s+window(?:\s*\(resets in\s+(?:about\s+)?([^)]+)\))?/i;
+export function parseNanoBananaCap(text: string | undefined): { model: string; left: number; resetsIn?: string } | undefined {
+  const m = text?.match(NANO_BANANA_CAP);
+  if (!m) return undefined;
+  return { model: m[1].replace(/\s+/g, " "), left: /^no$/i.test(m[2]) ? 0 : Number(m[2]), resetsIn: m[3]?.trim() };
+}
+
+// What to do about it. flow_agent_images has no model input, so another model means flow_generate.
+function nanoBananaCapHint(text: string | undefined): string {
+  const cap = parseNanoBananaCap(text);
+  if (!cap) return "";
+  const wait = `wait for the reset${cap.resetsIn ? ` (in ~${cap.resetsIn})` : ""}`;
+  const others = ["Nano Banana 2.1", "Nano Banana 2 Lite"].filter((m) => m.toLowerCase() !== cap.model.toLowerCase());
+  return (
+    `24h cap: ${cap.model} has ${cap.left || "no"} image(s) left. ` +
+    (cap.left ? `Split the batch to <=${cap.left} image(s), ${wait},` : `${wait[0].toUpperCase()}${wait.slice(1)}`) +
+    ` or use flow_generate with ${others.map((m) => `model='${m}'`).join(" or ")} ` +
+    `(0 credits; 2 Lite only makes 16:9, 9:16, 4:3, 3:4 and 1:1).`
+  );
+}
+
 export async function runAgentBatch(job: Job): Promise<string[]> {
   const state = await getFlowState();
   if (!state.signedIn || !state.inProject) throw new Error(state.hint);
@@ -2513,6 +2745,7 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
   let failedTiles = 0;
   let agentRetries = 0;
   let agentProblem = "";
+  let capHint = "";
   let collectionProblem = "";
   try {
     // References are uploaded once with readable names (the agent sees them), before Agent mode hides the upload menu.
@@ -2542,8 +2775,9 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
         if (todo.length > AGENT_CHUNK) step(job, `asking the agent for scenes ${numberOf(chunk[0])}-${numberOf(chunk[chunk.length - 1])}`);
         const out = await agentRound(page, job, scenes, chunk, round > 0, files, done);
         agentTimedOut ||= out.timedOut;
-        failedTiles = out.failedTiles;
+        failedTiles += out.failedTiles; // each round counts only its own failures
         if (!out.produced) {
+          capHint = nanoBananaCapHint(out.reply);
           // The agent drew nothing for a whole request: stop asking it, and never quietly switch to one by one.
           if (!done.size) agentProblem = `it drew nothing${out.reply ? `; it said: "${out.reply}"` : ""}.`;
           break rounds;
@@ -2571,7 +2805,7 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
   // "I always see you creating one by one"). Stop and say why; the one-by-one route is only for the few scenes a
   // working agent dropped.
   if (agentProblem && !done.size) {
-    throw new Error(`Flow's agent could not run this batch: ${agentProblem} Nothing was made one by one instead.`);
+    throw new Error(`Flow's agent could not run this batch: ${agentProblem}${capHint ? ` [${capHint}]` : ""} Nothing was made one by one instead.`);
   }
   if (collectionProblem) {
     throw new Error(
@@ -2599,7 +2833,8 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
   // One by one is only for the odd scene a working agent dropped. More than a few go back as "still failed", and
   // Retry asks the agent again for just those, in bulk.
   const MAX_ONE_BY_ONE = 3;
-  if (missing.length > MAX_ONE_BY_ONE) {
+  // At the 24h cap the one-by-one route would use the same capped default model, so it is skipped as well.
+  if (capHint || missing.length > MAX_ONE_BY_ONE) {
     failed.push(...missing.map(numberOf));
     missing.length = 0;
   }
@@ -2642,7 +2877,8 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
   files.sort();
   job.note = [
     // What still needs doing first: the panel shows only the start of a long note.
-    failed.length ? `still failed: scene ${failed.join(", ")} (use Retry)` : "",
+    failed.length ? `still failed: scene ${failed.join(", ")} (use Retry${capHint ? " once the cap allows" : ""})` : "",
+    capHint,
     agentProblem ? `agent mode failed (${agentProblem}), so the images were made one by one` : "",
     agentTimedOut ? "the agent stalled and was stopped" : "",
     `${done.size} of ${scenes.length} scenes came from the agent`,
@@ -2668,14 +2904,19 @@ export async function createProject(title?: string): Promise<{ id: string; url: 
   const button = page.getByRole("button", { name: /new project/i }).first();
   // Since 2026-12-15 the home page has tabs "Quick Flows" | "Projects", and "New project" sits on the Projects tab
   // (mapped 2026-12-16). Flow reopens the tab last used, so pick Projects when Quick Flows is showing.
-  const projects = page.getByRole("tablist", { name: "Homepage sections" }).getByRole("tab", { name: "Projects", exact: true });
-  await button.or(projects).first().waitFor({ state: "visible", timeout: 30_000 }).catch(() => undefined);
-  if ((await projects.isVisible().catch(() => false)) && (await projects.getAttribute("aria-selected").catch(() => null)) !== "true") {
-    await projects.click({ timeout: 5000 });
+  const projectsTab = page.getByRole("tablist", { name: "Homepage sections" }).getByRole("tab", { name: "Projects", exact: true }).or(page.getByRole("tab", { name: /^\s*(grid_view\s*)?Projects\s*$/i })).first();
+  await button.or(projectsTab).first().waitFor({ state: "visible", timeout: 30_000 }).catch(() => undefined);
+  // A "What's new" popup blocks the page; closing it can leave for /changelogs, so come back home if it did.
+  if (await closeWhatsNew(page).catch(() => false) && !/flow\.google\.com\/?(\?|$)/.test(page.url())) {
+    await page.goto(inEnglish("https://flow.google.com/"), { waitUntil: "domcontentloaded" });
+    await button.or(projectsTab).first().waitFor({ state: "visible", timeout: 30_000 }).catch(() => undefined);
+  }
+  if ((await projectsTab.isVisible().catch(() => false)) && (await projectsTab.getAttribute("aria-selected").catch(() => null)) !== "true") {
+    await projectsTab.click({ timeout: 10_000 }).catch(() => undefined);
     await page.waitForTimeout(1000);
   }
   await button.waitFor({ state: "visible", timeout: 30_000 }).catch(() => {
-    throw new Error("Flow's home page shows no \"New project\" button. Check the Flow window is signed in.");
+    throw new Error("Flow's home page shows no \"New project\" button (looked on the Projects tab too). Check the Flow window is signed in.");
   });
   await button.click();
   await page.waitForURL(/\/project\/[0-9a-f-]{36}/, { timeout: 30_000 }).catch(() => {
