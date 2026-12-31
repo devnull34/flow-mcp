@@ -1,23 +1,69 @@
-// Downloads when Chrome runs on ANOTHER computer (its CDP port reached through an SSH tunnel). Chrome then writes files
-// to that computer's disk, so watching local folders never finds them, and Playwright's download.saveAs() reads a local
-// path too. Everything here goes over the CDP connection we already have, with no ssh/scp or shared folder: Chrome
-// reports each finished download and its path, and an <input type=file> pointed at that path lets the page read the bytes.
-import { closeSync, mkdirSync, openSync, rmSync, writeSync } from "node:fs";
+// Downloads, followed by the id (GUID) Chrome gives each one. Chrome itself reports when a download begins, when it is
+// finished and where the file is, so no folder is ever watched and nothing else that lands on disk can be taken for ours.
+//
+// Chrome may also run on ANOTHER computer (its CDP port reached through an SSH tunnel). It then writes files to that
+// computer's disk, and Playwright's download.saveAs() reads a local path too. That case goes over the CDP connection we
+// already have, with no ssh/scp or shared folder: an <input type=file> pointed at the reported path lets the page read
+// the bytes.
+//
+// TODO (B3): fetching a tile's own media URL when the menu download fails is left out on purpose. Which size suffix is
+// the original has to be measured against a menu download first.
+import { closeSync, existsSync, mkdirSync, openSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import type { CDPSession, Page } from "playwright-core";
-import { getBrowser } from "./chrome.js";
+import { HOME_DIR, chromeUserAgent, getBrowser } from "./chrome.js";
 
 // A folder on Chrome's computer, in that computer's own path style. Chrome creates it.
 const REMOTE_DIR = process.env.FLOW_MCP_REMOTE_DOWNLOADS ?? "/tmp/flow-mcp-downloads";
+const LOCAL_DIR = join(HOME_DIR, "downloads");
 const CHUNK = 4 * 1024 * 1024;
 
-interface RemoteDownload {
+interface Download {
   state: "inProgress" | "completed" | "canceled";
   path: string;
 }
 
+// Every download Chrome has reported, by GUID, in the order they began.
+export class DownloadTracker {
+  private downloads = new Map<string, Download>();
+
+  // `pathOf` is where "allowAndName" puts a download; Chrome's own report of the path wins when it gives one, which also
+  // covers a file that went elsewhere because another CDP client reset the folder.
+  listen(session: Pick<CDPSession, "on">, pathOf: (guid: string) => string): void {
+    session.on("Browser.downloadWillBegin", ({ guid }) => void this.downloads.set(guid, { state: "inProgress", path: pathOf(guid) }));
+    session.on("Browser.downloadProgress", ({ guid, state, filePath }) => {
+      const d = this.downloads.get(guid);
+      if (!d) return;
+      d.state = state;
+      if (filePath) d.path = filePath;
+    });
+  }
+
+  now(): Set<string> {
+    return new Set(this.downloads.keys());
+  }
+
+  // Waits for the first download that began after `before` was taken, and only for that one: another download that
+  // overlaps it, even one that finishes sooner, is never returned in its place.
+  async next(before: Set<string>, timeoutMs: number, sleep: (ms: number) => Promise<unknown>): Promise<{ guid: string; path: string }> {
+    const deadline = Date.now() + timeoutMs;
+    let guid: string | undefined;
+    for (;;) {
+      guid ??= [...this.downloads.keys()].find((g) => !before.has(g));
+      const d = guid === undefined ? undefined : this.downloads.get(guid);
+      if (guid !== undefined && d?.state === "completed") return { guid, path: d.path };
+      if (d?.state === "canceled") throw new Error("Chrome canceled the download (is its disk full, or its download folder not writable?).");
+      if (Date.now() >= deadline) break;
+      await sleep(250);
+    }
+    const waited = `within ${Math.round(timeoutMs / 1000)} s`;
+    throw new Error(guid === undefined ? `Flow was asked for the download but Chrome never started one ${waited}.` : `Chrome started the download but did not finish it ${waited}.`);
+  }
+}
+
 let session: CDPSession | undefined;
-const downloads = new Map<string, RemoteDownload>();
+let remote = false; // Chrome runs on another computer
+const tracker = new DownloadTracker();
 
 // Chrome names its own system in its user agent; a different one from ours means it is not on this computer. Two
 // computers with the same system look alike, so FLOW_MCP_REMOTE_CHROME=1 (or 0) settles it by hand.
@@ -27,35 +73,27 @@ export function isRemoteChrome(userAgent: string, platform: string = process.pla
   return theirs !== undefined && theirs !== platform;
 }
 
-// Called before every download, like the local override, because another CDP client attaching resets the folder.
-export async function watchRemoteDownloads(): Promise<void> {
+// Points Chrome's downloads at our folder and listens to its reports. Called before every download, because another CDP
+// client attaching resets the folder browser-wide.
+export async function watchDownloads(): Promise<void> {
+  remote = isRemoteChrome(await chromeUserAgent().catch(() => ""));
+  if (!remote) mkdirSync(LOCAL_DIR, { recursive: true });
   // The old session goes first: Chrome drops a session's download override when that session ends.
   await session?.detach().catch(() => {});
   session = await (await getBrowser()).newBrowserCDPSession();
-  session.on("Browser.downloadWillBegin", ({ guid }) => downloads.set(guid, { state: "inProgress", path: `${REMOTE_DIR}/${guid}` }));
-  session.on("Browser.downloadProgress", ({ guid, state, filePath }) => {
-    const d = downloads.get(guid);
-    if (!d) return;
-    d.state = state;
-    if (filePath) d.path = filePath;
-  });
-  await session.send("Browser.setDownloadBehavior", { behavior: "allowAndName", downloadPath: REMOTE_DIR, eventsEnabled: true });
+  tracker.listen(session, (guid) => (remote ? `${REMOTE_DIR}/${guid}` : join(LOCAL_DIR, guid)));
+  await session.send("Browser.setDownloadBehavior", { behavior: "allowAndName", downloadPath: remote ? REMOTE_DIR : LOCAL_DIR, eventsEnabled: true });
 }
 
-export const remoteDownloadsNow = (): string[] => [...downloads.keys()];
+// The downloads known before the click, to hand to fetchDownload after it.
+export const downloadsNow = (): Set<string> => tracker.now();
 
-// Waits for a download that is not in `before`, copies it into `localDir` and returns the local path.
-export async function fetchRemoteDownload(page: Page, before: Set<string>, localDir: string, timeoutMs: number): Promise<string> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    await page.waitForTimeout(250);
-    for (const [guid, d] of downloads) {
-      if (before.has(guid) || d.state === "inProgress") continue;
-      if (d.state === "canceled") throw new Error("The remote Chrome canceled the download (is its disk full, or its download folder not writable?).");
-      return await copyFromChrome(page, d.path, join(localDir, guid));
-    }
-  }
-  throw new Error(`Flow started the download but the remote Chrome never reported it finished (its folder: ${REMOTE_DIR}).`);
+// Waits for the download the click started and returns its path on this computer.
+export async function fetchDownload(page: Page, before: Set<string>, timeoutMs: number): Promise<string> {
+  const { guid, path } = await tracker.next(before, timeoutMs, (ms) => page.waitForTimeout(ms));
+  if (remote) return copyFromChrome(page, path, join(LOCAL_DIR, guid));
+  if (!existsSync(path)) throw new Error(`Chrome reported the download finished, but the file is not at ${path}.`);
+  return path;
 }
 
 async function copyFromChrome(page: Page, remotePath: string, localPath: string): Promise<string> {

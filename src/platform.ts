@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, renameSync, statSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, extname, join } from "node:path";
+import { basename, extname, join, posix, win32 } from "node:path";
 
 // Everything that differs between macOS, Windows and Linux lives here, so the rest of the code stays the same on all
 // three. macOS is the tested platform; the Windows and Linux branches are written to each system's own documented
@@ -24,6 +24,54 @@ export function powershell(script: string, timeout = 120_000): string {
     timeout,
     windowsHide: true,
   });
+}
+
+// Whether two paths name the same file. Windows ignores upper and lower case, so Final.mp4 and final.mp4 are one file.
+export function samePath(a: string, b: string, platform: string = process.platform): boolean {
+  return platform === "win32" ? win32.resolve(a).toLowerCase() === win32.resolve(b).toLowerCase() : posix.resolve(a) === posix.resolve(b);
+}
+
+// Renames a file onto `dest`, replacing it. On Windows a virus scanner or indexer holding either file refuses that for
+// a moment, so it is tried a few times.
+function renameFile(src: string, dest: string, rename: typeof renameSync): void {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return rename(src, dest);
+    } catch (err) {
+      if (!IS_WIN || attempt >= 6 || !["EPERM", "EACCES", "EBUSY"].includes((err as NodeJS.ErrnoException).code ?? "")) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * attempt);
+    }
+  }
+}
+
+// Moves a file, also onto another drive, where a plain rename answers EXDEV: then it is copied beside `dest`, flushed to
+// disk and renamed, so `dest` never holds half a file, and only then is `src` removed. `rename` is there for the tests.
+export function moveFile(src: string, dest: string, rename: typeof renameSync = renameSync): void {
+  try {
+    return renameFile(src, dest, rename);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EXDEV") throw err;
+  }
+  const tmp = `${dest}.${process.pid}.tmp`;
+  try {
+    copyFileSync(src, tmp);
+    const fd = openSync(tmp, "r+");
+    try {
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameFile(tmp, dest, rename);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
+  // The move is done; a source that will not go is only a leftover.
+  try {
+    rmSync(src, { force: true });
+  } catch (err) {
+    console.error(`[flow-mcp] could not remove ${src} after copying it: ${err instanceof Error ? err.message : err}`);
+  }
 }
 
 // Puts a file or folder in the system's own bin so it can be restored: the Mac's Trash, Windows' Recycle Bin, or the

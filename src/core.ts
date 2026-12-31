@@ -9,7 +9,7 @@ import { extractFirstFrame, extractFrameAt, extractLastFrame } from "./chain.js"
 import { burnCaptions, captionedName, captionSetup, previewCaptions, transcribe } from "./captions.js";
 import { presenter } from "./presenter.js";
 import { CLASSIC_ASPECTS, IMAGE_ASPECTS, characterLook, createCharacter, createProject, downloadAsset, downloadCollection, trashAsset, editCharacter, endSubmission, findMedia, getFlowState, listAssets, peekFlowState, saveMedia, forgetCharacter, listCharacters, rememberCharacter, runAgentBatch, runContinue, runEdit, runExtend, runGeneration } from "./flow.js";
-import { CreditBudget, JobQueue, canRetry, retryBlocked, type Job } from "./queue.js";
+import { CreditBudget, JobQueue, canRetry, retryBlocked, type Job, type SceneParams } from "./queue.js";
 import { JobStore } from "./job-store.js";
 import { BusyError, NamedMutex } from "./mutex.js";
 import { AccountFlaggedError } from "./notice-watch.js";
@@ -554,6 +554,34 @@ export const VOICES = [
   { name: "Iapetus", description: "male, clear, mid-low pitch" },
 ];
 
+const CLIP = /\.(mp4|webm|mov)$/i;
+
+// The settings for ONE attempt at a job, with the previous scene's still, clip ends and so on filled in. Always a copy:
+// writing them into job.params made a retry add the previous still again and push the caller's own references out.
+export async function attemptParams(params: SceneParams, filesOf: (jobId: string) => string[] | undefined): Promise<SceneParams> {
+  const p: SceneParams = { ...params, reference_images: params.reference_images && [...params.reference_images] };
+  const { chain_from, reference_from } = p;
+  if (reference_from) {
+    const still = filesOf(reference_from)?.find((f) => /\.(jpe?g|png|webp)$/i.test(f));
+    if (!still) throw new Error(`reference_previous: the previous scene (${reference_from}) produced no image.`);
+    p.reference_images = [still, ...(p.reference_images ?? [])].slice(0, 3);
+  }
+  // A clip given as the first frame means "carry on from where it ends", so a clip made in an earlier call can be
+  // continued after the user has looked at it.
+  const ff = p.first_frame;
+  if (ff && !ff.startsWith("asset:") && CLIP.test(ff)) p.first_frame = p.first_frame_at !== undefined ? await extractFrameAt(ff, p.first_frame_at) : await extractLastFrame(ff);
+  // And a clip given as the last frame means "end where it begins": with both, a middle clip can be redone without
+  // touching the clips on either side.
+  const lf = p.last_frame;
+  if (lf && !lf.startsWith("asset:") && CLIP.test(lf)) p.last_frame = await extractFirstFrame(lf);
+  if (chain_from) {
+    const clip = filesOf(chain_from)?.find((f) => CLIP.test(f));
+    if (!clip) throw new Error(`chain_previous: the previous scene (${chain_from}) produced no video, so this scene was skipped.`);
+    p.first_frame = await extractLastFrame(clip);
+  }
+  return p;
+}
+
 export class LocalCore implements Core {
   private tab = new NamedMutex();
   // The job flow_reconcile is looking for right now: it must not be run again meanwhile.
@@ -587,31 +615,11 @@ export class LocalCore implements Core {
   }
 
   private async runJob(job: Job): Promise<string[]> {
-    const { chain_from, reference_from } = job.params;
-    if (reference_from) {
-      const still = this.queue.get(reference_from)?.files.find((f) => /\.(jpe?g|png|webp)$/i.test(f));
-      if (!still) throw new Error(`reference_previous: the previous scene (${reference_from}) produced no image.`);
-      job.params.reference_images = [still, ...(job.params.reference_images ?? [])].slice(0, 3);
-    }
-    // A clip given as the first frame means "carry on from where it ends", so a clip made in an earlier call can be
-    // continued after the user has looked at it.
-    const ff = job.params.first_frame;
-    if (ff && !ff.startsWith("asset:") && /\.(mp4|webm|mov)$/i.test(ff))
-      job.params.first_frame = job.params.first_frame_at !== undefined ? await extractFrameAt(ff, job.params.first_frame_at) : await extractLastFrame(ff);
-    // And a clip given as the last frame means "end where it begins": with both, a middle clip can be redone without
-    // touching the clips on either side.
-    const lf = job.params.last_frame;
-    if (lf && !lf.startsWith("asset:") && /\.(mp4|webm|mov)$/i.test(lf)) job.params.last_frame = await extractFirstFrame(lf);
-    if (chain_from) {
-      const clip = this.queue.get(chain_from)?.files.find((f) => /\.(mp4|webm|mov)$/i.test(f));
-      if (!clip) throw new Error(`chain_previous: the previous scene (${chain_from}) produced no video, so this scene was skipped.`);
-      job.params.first_frame = await extractLastFrame(clip);
-    }
     if (job.params.continue_from) return runContinue(job);
     if (job.params.agent_scenes) return runAgentBatch(job);
     if (job.params.edit_asset) return runEdit(job);
     if (job.params.extend_asset) return runExtend(job);
-    return runGeneration(job);
+    return runGeneration(job, await attemptParams(job.params, (id) => this.queue.get(id)?.files));
   }
 
   // The plan and credits need the tab, so they are only read when nothing else is using it.

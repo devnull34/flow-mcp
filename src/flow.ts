@@ -1,12 +1,13 @@
-import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, extname, join } from "node:path";
 import type { Locator, Page } from "playwright-core";
-import { HOME_DIR, chromeUserAgent, getFlowPage, inEnglish, peekFlowUrl } from "./chrome.js";
-import { fetchRemoteDownload, isRemoteChrome, remoteDownloadsNow, watchRemoteDownloads } from "./remote-download.js";
+import { HOME_DIR, getFlowPage, inEnglish, peekFlowUrl } from "./chrome.js";
+import { downloadsNow, fetchDownload, watchDownloads } from "./remote-download.js";
 import { AccountFlaggedError, classifyNotice, readNotices, watchNotices, type Notice } from "./notice-watch.js";
-import { markNotCharged, markSubmitted, parseCredits, persist, rememberMedia, type Job } from "./queue.js";
+import { markNotCharged, markSubmitted, parseCredits, persist, rememberMedia, type Job, type SceneParams } from "./queue.js";
 import { armSubmitWatch, type SubmitReply } from "./submit-watch.js";
+import { commitFile, extensionOf } from "./commit-file.js";
 import { extractZip } from "./platform.js";
 
 export interface FlowState {
@@ -26,6 +27,7 @@ const VIDEO_TIMEOUT_MS = 12 * 60_000;
 const FAILURE_TEXT = /failed|couldn.t|unable/i;
 
 export { CreditBudget, parseCredits } from "./queue.js";
+export { extensionOf } from "./commit-file.js";
 
 const pause = (page: Page, ms: number) => page.waitForTimeout(ms);
 
@@ -888,8 +890,7 @@ async function closeSettings(page: Page): Promise<void> {
   if (await popover.count()) await page.getByRole("button", { name: "Settings trigger" }).click({ timeout: 5000 }).catch(() => undefined);
 }
 
-async function applySettings(page: Page, job: Job, direct = false): Promise<number> {
-  const s = job.params;
+async function applySettings(page: Page, s: SceneParams, direct = false): Promise<number> {
   const framesMode = Boolean(s.first_frame || s.last_frame);
   await openSettings(page);
   // With a direct command (agent-first layout) the command already chose image/video and frames/ingredients.
@@ -1106,62 +1107,6 @@ function tileByIdOrTitle(page: Page, id: string, title?: string): TileResolver {
   };
 }
 
-const DOWNLOAD_DIR = join(HOME_DIR, "downloads");
-let downloadsReady = false;
-let remoteChrome = false; // Chrome runs on another computer: its files come back over CDP (remote-download.ts)
-
-// Playwright keeps a download in a per-connection temp file it can delete from under us; pointing Chrome itself at a
-// directory we own makes the bytes ours the moment they land.
-async function useOwnDownloadDir(page: Page): Promise<void> {
-  remoteChrome = isRemoteChrome(await chromeUserAgent().catch(() => ""));
-  if (remoteChrome) return watchRemoteDownloads();
-  // Setting this once per process was not enough: another CDP client attaching resets it browser-wide, and Chrome
-  // quietly goes back to ~/Downloads. Every file we "could not download" tonight was sitting there the whole time,
-  // so this is re-asserted before every single download rather than cached behind a flag.
-  mkdirSync(DOWNLOAD_DIR, { recursive: true });
-  const cdp = await page.context().newCDPSession(page);
-  await cdp.send("Browser.setDownloadBehavior", { behavior: "allowAndName", downloadPath: DOWNLOAD_DIR, eventsEnabled: true }).catch(() => {});
-  downloadsReady = true;
-}
-
-// Chrome's own Downloads folder, where files land whenever the override above has been reset out from under us.
-const SYSTEM_DOWNLOADS = join(homedir(), "Downloads");
-
-// Everything already sitting in either folder, so a new arrival can be told apart from what was there before.
-function downloadsNow(): Set<string> {
-  if (remoteChrome) return new Set(remoteDownloadsNow());
-  const seen = new Set<string>();
-  for (const dir of [DOWNLOAD_DIR, SYSTEM_DOWNLOADS]) if (existsSync(dir)) for (const f of readdirSync(dir)) seen.add(`${dir}/${f}`);
-  return seen;
-}
-
-// Waits for a file to finish arriving in our download directory and returns it.
-async function waitForDownloadedFile(page: Page, before: Set<string>, timeoutMs: number): Promise<string> {
-  if (remoteChrome) return fetchRemoteDownload(page, before, DOWNLOAD_DIR, timeoutMs);
-  const deadline = Date.now() + timeoutMs;
-  let stable: { path: string; size: number } | undefined;
-  while (Date.now() < deadline) {
-    // Every quarter second: an image is there in well under a second, and a size that held still across two checks
-    // still proves Chrome has finished writing it.
-    await pause(page, 250);
-    // Both places: ours, and Chrome's own folder for when the override has been reset behind our back.
-    const candidates: string[] = [];
-    for (const dir of [DOWNLOAD_DIR, SYSTEM_DOWNLOADS]) {
-      if (!existsSync(dir)) continue;
-      for (const f of readdirSync(dir)) {
-        if (before.has(`${dir}/${f}`) || f.endsWith(".crdownload") || f.startsWith(".")) continue;
-        candidates.push(join(dir, f));
-      }
-    }
-    for (const path of candidates) {
-      const size = statSync(path).size;
-      if (stable?.path === path && stable.size === size && size > 0) return path;
-      stable = { path, size };
-    }
-  }
-  throw new Error("Flow started the download but no file arrived in either the tool's folder or ~/Downloads.");
-}
-
 // The band of the viewport no fixed bar covers. Flow's header sits over the top of the grid and its floating composer
 // (prompt box) over the bottom, so a point aimed under either never reaches the tile: More options / right-click
 // missed there and the download failed with "Flow's tile menu did not open."
@@ -1229,42 +1174,19 @@ function visibleWithin(locator: Locator, timeout: number): Promise<boolean> {
   return locator.waitFor({ state: "visible", timeout }).then(() => true, () => false);
 }
 
-// Chrome's "allowAndName" writes each download under a bare id with NO extension, so there is nothing to copy from
-// the filename and everything was landing as .mp4 - including stills, which arrived as clip-01.mp4. Read the first
-// bytes instead and name the file after what it actually is.
-export function extensionOf(file: string): string {
-  const head = Buffer.alloc(12);
-  const fd = openSync(file, "r");
-  try {
-    readSync(fd, head, 0, 12, 0);
-  } finally {
-    closeSync(fd);
-  }
-  if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return ".jpeg";
-  if (head[0] === 0x89 && head.subarray(1, 4).toString("latin1") === "PNG") return ".png";
-  if (head.subarray(0, 4).toString("latin1") === "RIFF" && head.subarray(8, 12).toString("latin1") === "WEBP") return ".webp";
-  if (head.subarray(4, 8).toString("latin1") === "ftyp") return ".mp4";
-  if (head.subarray(0, 4).toString("latin1") === "GIF8") return ".gif";
-  // Flow hands back a ZIP when one tile holds several takes (a generation made at x2-x4): the takes come bundled.
-  if (head[0] === 0x50 && head[1] === 0x4b && head[2] === 0x03 && head[3] === 0x04) return ".zip";
-  // Anything else is unknown. Naming it .mp4 (the old fallback) made two ZIPs look like broken videos and broke a cut.
-  return ".bin";
-}
-
 // Unpacks a multi-take ZIP into <stem>.mp4, <stem>-v2.mp4, ... - the same names a multi-variant generation gets - so
 // every take is usable instead of one unplayable archive. The ZIP is kept beside them, renamed, in case it is wanted.
 function unpackTakes(zip: string, targetStem: string): string[] {
   const work = mkdtempSync(join(tmpdir(), "flow-takes-"));
-  const takes = extractZip(zip, work).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-  const out: string[] = [];
-  for (const [i, path] of takes.entries()) {
-    const dest = `${targetStem}${i ? `-v${i + 1}` : ""}${extensionOf(path)}`;
-    renameSync(path, dest);
-    out.push(dest);
+  try {
+    const takes = extractZip(zip, work).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    const out = takes.map((path, i) => commitFile(path, `${targetStem}${i ? `-v${i + 1}` : ""}${extensionOf(path)}`));
+    commitFile(zip, `${targetStem}-takes.zip`, { kind: "zip" });
+    if (!out.length) throw new Error("Flow sent a ZIP with nothing usable inside it.");
+    return out;
+  } finally {
+    rmSync(work, { recursive: true, force: true });
   }
-  renameSync(zip, `${targetStem}-takes.zip`);
-  if (!out.length) throw new Error("Flow sent a ZIP with nothing usable inside it.");
-  return out;
 }
 
 // ---- Collections: the whole batch in ONE download (mapped live 2026-11-07, the user's idea) ----------------------
@@ -1457,7 +1379,7 @@ async function openCollection(page: Page, name: string): Promise<void> {
 
 // In the collection's own view: top bar More options -> Download collection -> one ZIP.
 async function downloadOpenCollection(page: Page, timeoutMs: number): Promise<string> {
-  await useOwnDownloadDir(page);
+  await watchDownloads();
   await page.mouse.move(2, 2); // no tile toolbar may be showing: tiles have their own "More options"
   // Flow hides its top bar once the grid is scrolled, and counting the collection scrolls it.
   await scrollToTop(page);
@@ -1477,7 +1399,7 @@ async function downloadOpenCollection(page: Page, timeoutMs: number): Promise<st
     throw new CollectionError('The collection\'s menu has no "Download collection".');
   }
   await item.click();
-  const zip = await waitForDownloadedFile(page, before, timeoutMs).catch(() => {
+  const zip = await fetchDownload(page, before, timeoutMs).catch(() => {
     throw new CollectionError("Flow was asked for the collection's ZIP but no file arrived.");
   });
   if (extensionOf(zip) !== ".zip") throw new CollectionError(`Flow's collection download was not a ZIP (${extensionOf(zip)}).`);
@@ -1496,8 +1418,7 @@ function unpackCollection(zip: string, dir: string, wanted?: { id: string; stem:
       mkdirSync(dir, { recursive: true });
       for (const p of entries) {
         const dest = join(dir, basename(p, extname(p)).replace(/[^\w.-]+/g, "_") + extensionOf(p));
-        copyFileSync(p, dest);
-        files.push(dest);
+        files.push(commitFile(p, dest));
       }
       return { files, saved };
     }
@@ -1508,10 +1429,9 @@ function unpackCollection(zip: string, dir: string, wanted?: { id: string; stem:
     }
     for (const w of wanted) {
       const p = byId.get(w.id.slice(0, 8));
-      if (!p) continue;
+      if (!p || !statSync(p).size) continue; // an empty one counts as missing, so the ZIP is fetched again
       const dest = `${w.stem}${extensionOf(p)}`;
-      copyFileSync(p, dest);
-      files.push(dest);
+      files.push(commitFile(p, dest));
       saved.set(w.id, dest);
     }
     return { files, saved };
@@ -1658,7 +1578,7 @@ async function renameTile(page: Page, tile: Locator, title: string): Promise<boo
 }
 
 async function downloadTile(page: Page, target: Locator | TileResolver, targetStem: string, quality: DownloadQuality): Promise<string[]> {
-  await useOwnDownloadDir(page);
+  await watchDownloads();
   const resolve: TileResolver = typeof target === "function" ? target : async () => target;
   let lastError: unknown;
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -1718,15 +1638,11 @@ async function downloadTile(page: Page, target: Locator | TileResolver, targetSt
         await wanted.click();
       }
       // Upscales are rendered on demand, so they can take minutes to appear.
-      const file = await waitForDownloadedFile(page, before, quality === "upscaled" ? 600_000 : 180_000);
+      const file = await fetchDownload(page, before, quality === "upscaled" ? 600_000 : 180_000);
       const kind = extensionOf(file);
       let saved: string[];
       if (kind === ".zip") saved = unpackTakes(file, targetStem);
-      else {
-        const target = `${targetStem}${kind}`;
-        renameSync(file, target);
-        saved = [target];
-      }
+      else saved = [commitFile(file, `${targetStem}${kind}`)];
       await page.keyboard.press("Escape");
       await scrollToTop(page);
       return saved;
@@ -1823,12 +1739,12 @@ async function ensureProjectGrid(page: Page): Promise<void> {
   await scrollToTop(page);
 }
 
-// Drives one generation in the Flow tab and returns the downloaded file paths.
-export async function runGeneration(job: Job): Promise<string[]> {
+// Drives one generation in the Flow tab and returns the downloaded file paths. `s` is this attempt's own copy of the
+// settings when some had to be worked out first (attemptParams in core.ts); job.params stays as the caller asked.
+export async function runGeneration(job: Job, s: SceneParams = { ...job.params }): Promise<string[]> {
   const state = await getFlowState();
   if (!state.signedIn || !state.inProject) throw new Error(state.hint);
   const page = await getFlowPage();
-  const s = job.params;
 
   await ensureProjectGrid(page);
   await closeAgentPanel(page);
@@ -1856,7 +1772,7 @@ export async function runGeneration(job: Job): Promise<string[]> {
     await useCommand(page, s.type === "image" ? "image" : framesMode ? "animate" : "video");
   }
 
-  const quote = await applySettings(page, job, direct);
+  const quote = await applySettings(page, s, direct);
   job.credits = job.quoted_credits = quote;
   if (quote > s.max_credits) {
     throw new Error(
@@ -2015,9 +1931,9 @@ async function leaveCharacterEditor(page: Page): Promise<void> {
 // The portrait's own toolbar (Download image, Delete image) sits invisible with pointer events off until a real pointer
 // moves over the picture - the same rule as grid tiles - so a plain click lands on the image and times out. That, plus
 // Playwright's download event, is why an edit that worked never reached disk (2026-10-02). Point at the picture, then
-// download through the same watched folders as every other file.
+// download the same way as every other file.
 async function savePortrait(page: Page, name: string): Promise<string> {
-  await useOwnDownloadDir(page);
+  await watchDownloads();
   const dir = join(process.env.FLOW_MCP_OUTPUT ?? join(homedir(), "flow-mcp-out"), "_cast");
   mkdirSync(dir, { recursive: true });
   const picture = page.getByRole("img", { name: "Generated character image" }).first();
@@ -2032,10 +1948,8 @@ async function savePortrait(page: Page, name: string): Promise<string> {
     );
   }
   if (!pressed) throw new Error("Flow never showed the portrait's Download image button");
-  const file = await waitForDownloadedFile(page, before, 90_000);
-  const portrait = join(dir, `${name.replace(/[^\w.-]+/g, "_")}${extensionOf(file)}`);
-  renameSync(file, portrait);
-  return portrait;
+  const file = await fetchDownload(page, before, 90_000);
+  return commitFile(file, join(dir, `${name.replace(/[^\w.-]+/g, "_")}${extensionOf(file)}`), { kind: "image" });
 }
 
 // Opens an existing character and restyles its portrait in place (Nano Banana, free) instead of making a new one.
@@ -2307,7 +2221,7 @@ export async function trashAsset(name: string): Promise<{ trashed: string }> {
 // scene..." before the file arrives (a 29 s scene took a few seconds). The user showed this route; verified 2026-10-01.
 // Nothing may be pressed while it exports - an Escape here cancelled an earlier attempt.
 async function downloadScene(page: Page, scene: FlowAsset, targetStem: string): Promise<string[]> {
-  await useOwnDownloadDir(page);
+  await watchDownloads();
   const tile = tileOf(page, scene);
   await hoverTile(page, tile);
   const box = await tile.boundingBox();
@@ -2317,9 +2231,8 @@ async function downloadScene(page: Page, scene: FlowAsset, targetStem: string): 
   await pause(page, 3000);
   const before = downloadsNow();
   await page.getByRole("button", { name: "Download scene", exact: true }).click();
-  const file = await waitForDownloadedFile(page, before, 600_000);
-  const target = `${targetStem}${extensionOf(file)}`;
-  renameSync(file, target);
+  const file = await fetchDownload(page, before, 600_000);
+  const target = commitFile(file, `${targetStem}.mp4`, { kind: "video" });
   await page.getByRole("button", { name: "Back button to go to previous page" }).click().catch(() => {});
   await pause(page, 2000);
   await ensureProjectGrid(page).catch(() => {});

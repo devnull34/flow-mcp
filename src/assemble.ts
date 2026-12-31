@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
 
 import { renderEndCard } from "./captions.js";
-import { FFMPEG_HINT } from "./platform.js";
+import { commitFile } from "./commit-file.js";
+import { FFMPEG_HINT, moveFile, samePath } from "./platform.js";
 
 const run = promisify(execFile);
 const FFMPEG = process.env.FLOW_MCP_FFMPEG ?? "ffmpeg";
@@ -227,13 +228,35 @@ async function probe(file: string): Promise<ClipInfo> {
   };
 }
 
+// Renders beside `out` and puts the result in its place only once it is complete, so a render that fails (ffmpeg, a full
+// disk, a stopped process) leaves the film that was there before untouched.
+export async function renderThenCommit<T>(out: string, render: (part: string) => Promise<T>): Promise<T> {
+  const part = partOf(out);
+  let result: T;
+  try {
+    result = await render(part);
+  } catch (err) {
+    rmSync(part, { force: true });
+    throw err;
+  }
+  try {
+    commitFile(part, out, { kind: "video" });
+  } catch (err) {
+    // The render itself worked, so it is kept: on Windows a film open in a player cannot be replaced.
+    throw new Error(`The film was rendered but could not be saved as ${out} (is it open in a player?): ${(err as Error).message}${existsSync(part) ? ` It is kept as ${part}.` : ""}`);
+  }
+  return result;
+}
+
+const partOf = (out: string) => out.replace(/\.mp4$/i, "") + ".part.mp4";
+
 // Clips are normally scene-NN.mp4, but a film can also be cut from clips pulled out of Flow (clip-NN) or restyled
 // ones (edit-NN). Narration takes and previously assembled films are never treated as footage.
 function defaultClips(dir: string): string[] {
   if (!existsSync(dir)) {
     throw new Error(`There's no "${basename(dir)}" folder in your films yet. Add clips with "Upload a video" or "From my films", or type the name of a folder that already has clips in it.`);
   }
-  const files = readdirSync(dir).filter((f) => /\.mp4$/i.test(f) && !/^narration-/i.test(f));
+  const files = readdirSync(dir).filter((f) => /\.mp4$/i.test(f) && !/^narration-/i.test(f) && !/\.part(-\w+)?\.mp4$/i.test(f));
   const numbered = new Map<string, string>();
   for (const f of files.sort()) {
     const key = f.match(/^((?:scene|clip|edit)-\d+)(-v\d+)?\.mp4$/i)?.[1];
@@ -343,10 +366,18 @@ function musicCurve(points?: { at: number; volume: number }[]): string {
 
 // Joins the scene clips into one film, keeping their own sound and laying music / voiceover on top.
 export async function assemble(o: AssembleOptions): Promise<{ output: string; clips: string[]; duration: number; held_last_frame: number; loudness?: number }> {
+  const out = join(o.dir, o.output_name.replace(/[^\w.-]+/g, "_").replace(/(\.mp4)?$/, ".mp4"));
+  const part = partOf(out);
+  const inputs = [...(o.clips ?? []), o.music, o.voiceover, ...(o.inserts ?? []).map((x) => x.clip)];
+  if (inputs.some((f) => f && samePath(f, part))) throw new Error(`"${basename(part)}" is where this film is rendered, so it cannot be one of its inputs. Rename it first.`);
+  return renderThenCommit(out, (output) => render(o, out, output));
+}
+
+// Renders the film into `output`; `out` is its final name.
+async function render(o: AssembleOptions, out: string, output: string): ReturnType<typeof assemble> {
   // Clips can now come from anywhere, so the project folder the film is saved into may not exist yet.
   if (o.clips?.length) mkdirSync(o.dir, { recursive: true });
-  const out = join(o.dir, o.output_name.replace(/[^\w.-]+/g, "_").replace(/(\.mp4)?$/, ".mp4"));
-  const clips = (o.clips?.length ? o.clips : defaultClips(o.dir)).filter((c) => c !== out);
+  const clips = (o.clips?.length ? o.clips : defaultClips(o.dir)).filter((c) => !samePath(c, out));
   if (!clips.length) throw new Error(`No clips found in ${o.dir}. Generate or download a clip first, or pass clips explicitly.`);
   for (const f of [...clips, o.music, o.voiceover, ...(o.inserts ?? []).map((x) => x.clip)]) if (f && !existsSync(f)) throw new Error(`File not found: ${f}`);
 
@@ -544,7 +575,6 @@ export async function assemble(o: AssembleOptions): Promise<{ output: string; cl
   const level = o.loudness !== undefined ? `loudnorm=I=${Math.min(-9, Math.max(-30, o.loudness))}:TP=-1.5:LRA=11,aresample=48000` : "anull";
   filters.push(mix.length > 1 ? `${mix.join("")}amix=inputs=${mix.length}:duration=first:dropout_transition=0:normalize=0,${level}[a]` : `[clipaudio]${level}[a]`);
 
-  const output = out;
   args.push(
     "-filter_complex", filters.join(";"),
     "-map", picture, "-map", "[a]",
@@ -581,8 +611,9 @@ export async function assemble(o: AssembleOptions): Promise<{ output: string; cl
       const fixed = output.replace(/\.mp4$/, "") + "-ghosts.mp4";
       try {
         await run(FFMPEG, ["-y", "-v", "error", "-i", output, "-vf", steps.join(","), "-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", fixed], { maxBuffer: 32 * 1024 * 1024 });
-        renameSync(fixed, output);
+        moveFile(fixed, output);
       } finally {
+        rmSync(fixed, { force: true });
         rmSync(dir, { recursive: true, force: true });
       }
       watermarkNote = `watermark painted out, plus ${ghosts.length} brief second cop${ghosts.length === 1 ? "y" : "ies"} at ${ghosts.map((g) => `${g.at.toFixed(1)}-${g.to.toFixed(1)} s`).join(", ")}`;
@@ -600,13 +631,16 @@ export async function assemble(o: AssembleOptions): Promise<{ output: string; cl
         "-y", "-i", output, "-c:v", "copy",
         "-af", `volume=${(target - lufs).toFixed(2)}dB,alimiter=limit=0.84:level=false:attack=2:release=50`,
         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", fixed,
-      ], { maxBuffer: 32 * 1024 * 1024 });
-      renameSync(fixed, output);
+      ], { maxBuffer: 32 * 1024 * 1024 }).catch((err) => {
+        rmSync(fixed, { force: true });
+        throw err;
+      });
+      moveFile(fixed, output);
       lufs = await integratedLoudness(output);
     }
   }
   return {
-    output, clips, duration: infos.reduce((sum, i) => sum + i.duration, 0) + hold, held_last_frame: Number(hold.toFixed(2)),
+    output: out, clips, duration: infos.reduce((sum, i) => sum + i.duration, 0) + hold, held_last_frame: Number(hold.toFixed(2)),
     ...(lufs !== undefined ? { loudness: Number(lufs.toFixed(1)) } : {}),
     ...(watermarkNote ? { watermark: watermarkNote } : {}),
   };

@@ -934,3 +934,14 @@ The preview tool could not read the project while it lived in ~/Desktop; check t
      paused, running or submitted -> interrupted / maybe. Settled ones are kept 30 days for idempotency keys and hidden.
   6. Paid edit/extend/continue scan the whole grid and refuse an ambiguous title (pickAsset). An edit result gets the
      source's title, so a second edit of that clip needs a rename first.
+- PHASE 3 (2026-12-31; unit-tested, and the downloads tried in a throwaway Chrome on a local page; NOT yet run against live Flow, and
+  no real ffmpeg render was made: the PC it was written on has no ffmpeg):
+  1. Downloads are followed by Chrome's own GUID, on this computer and a remote one alike (remote-download.ts: watchDownloads
+     -> downloadsNow before the click -> fetchDownload after it). It takes the FIRST download that began after the click and only that
+     one. No folder is watched any more, ~/Downloads included: never bring that back.
+  2. Finished files go into place with commitFile (commit-file.ts: type checked, <dest>.part, rename) or moveFile (platform.ts:
+     also across drives). No bare renameSync for media.
+  3. assemble renders to <name>.part.mp4 and replaces the film only when everything worked.
+  4. attemptParams (core.ts) fills in reference_previous / chain_previous / clip frames on a copy for each attempt; never write
+     them into job.params.
+  5. TODO B3: fetching a tile's media URL as a fallback waits for a quality comparison with menu downloads.
