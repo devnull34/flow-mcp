@@ -439,9 +439,24 @@ const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const LIVE = location.protocol.startsWith("http") && TOKEN !== "__FLOW_" + "TOKEN__";
+const restartBanner = () => {
+  if (document.getElementById("restartBanner")) return;
+  const b = Object.assign(document.createElement("div"), { id: "restartBanner", textContent: "Studio restarted — reloading..." });
+  b.style.cssText = "position:fixed;top:0;left:0;right:0;z-index:999;background:var(--warn);color:#000;padding:10px 16px;font-weight:700;text-align:center";
+  document.body.append(b);
+};
 const api = async (method, body = {}) => {
   const res = await fetch(`/api/${method}`, { method: "POST", headers: { "content-type": "application/json", "x-flow-token": TOKEN }, body: JSON.stringify(body) });
+  if (res.status === 401) {
+    if (!sessionStorage.getItem("flow-studio-restarted")) {
+      sessionStorage.setItem("flow-studio-restarted", "1");
+      restartBanner();
+      setTimeout(() => location.reload(), 1200);
+    }
+    throw Object.assign(new Error("Studio restarted — reloading..."), { code: "UNAUTHORIZED" });
+  }
   const data = await res.json();
+  sessionStorage.removeItem("flow-studio-restarted");
   if (!res.ok) throw Object.assign(new Error(data.code === "BUSY" ? `The Flow tab is in use (${data.running_tool}). Try again in a moment.` : data.error || res.statusText), { code: data.code });
   return data;
 };
@@ -1191,16 +1206,29 @@ function renderStatus(st) {
   $("#pacing").innerHTML = st.stopped ? `<div class="hint" style="border-color:var(--bad)">${esc(st.stopped)}<br><button class="btn small" id="resumeQueue">I have checked, go on</button></div>` : st.pacing ? `<div class="pacing">⏱ ${esc(st.pacing)}</div>` : "";
   renderStatus.jobs = st.jobs;
   const jobs = [...st.jobs].reverse();
-  const sig = JSON.stringify(jobs.map((j) => [j.id, j.status, j.progress, j.files.length, j.credits, j.charged, j.attempts, j.failed_scenes?.length ?? 0]));
+  // The gallery is reloaded only when the finished files themselves change, not on every status tick.
+  const filesSig = JSON.stringify(jobs.flatMap((j) => j.files ?? []));
+  if (renderStatus.filesSig !== undefined && filesSig !== renderStatus.filesSig && LIVE) loadGallery(slateFolder());
+  renderStatus.filesSig = filesSig;
+  const sig = JSON.stringify(jobs.map((j) => [j.id, j.status, j.files.length, j.credits, j.charged, j.attempts, j.failed_scenes?.length ?? 0]));
+  const progSig = JSON.stringify(jobs.map((j) => [j.id, j.status, j.progress ?? ""]));
   if (sig !== renderStatus.sig) {
-    if (renderStatus.sig && LIVE) loadGallery(slateFolder());
     renderStatus.sig = sig;
-    $("#jobs").innerHTML = jobs.map((j) => `<div class="job"><div class="top"><span class="name">${esc((j.project || "").split(/[\\/]/).pop())} · ${esc(j.scene)}</span>
-      <span class="badge ${j.status}">${j.status}${j.progress ? " " + esc(j.progress) : ""}</span>${j.credits !== undefined ? `<span class="badge">${j.credits} cr${j.quoted_credits !== undefined && j.spent_credits === undefined ? " quoted" : j.status === "failed" && j.charged === "maybe" ? "?" : ""}</span>` : ""}${j.attempts > 1 ? `<span class="badge">try ${j.attempts}</span>` : ""}
+    renderStatus.progSig = progSig;
+    $("#jobs").innerHTML = jobs.map((j) => `<div class="job"><div class="top"><span class="name">${esc((j.project || "").split(/[\\/]/).pop())} A� ${esc(j.scene)}</span>
+      <span class="badge ${j.status}" data-progress="${esc(j.id)}">${j.status}${j.progress ? " " + esc(j.progress) : ""}</span>${j.credits !== undefined ? `<span class="badge">${j.credits} cr${j.quoted_credits !== undefined && j.spent_credits === undefined ? " quoted" : j.status === "failed" && j.charged === "maybe" ? "?" : ""}</span>` : ""}${j.attempts > 1 ? `<span class="badge">try ${j.attempts}</span>` : ""}
       ${/queued|paused|interrupted/.test(j.status) ? `<button class="btn small ghost" data-cancel="${j.id}">${j.status === "interrupted" ? "Close" : "Cancel"}</button>` : ""}${/failed|interrupted/.test(j.status) && j.charged === "maybe" ? `<button class="btn small" data-find="${j.id}">Find it</button>` : ""}${/failed|cancelled|paused|interrupted/.test(j.status) ? `<button class="btn small" data-retry="${j.id}">${j.status === "paused" ? "Start" : "Retry"}</button>` : ""}${j.status === "done" && j.failed_scenes?.length ? `<button class="btn small" data-retry="${j.id}">Retry ${j.failed_scenes.length} failed image${j.failed_scenes.length > 1 ? "s" : ""}</button>` : ""}</div>
-      ${j.status === "running" ? `<div class="meter"><i style="width:${parseInt(j.progress) || 4}%"></i></div>` : ""}
+      ${j.status === "running" ? `<div class="meter" data-meter="${esc(j.id)}"><i style="width:${parseInt(j.progress) || 4}%"></i></div>` : ""}
       <p>${esc(j.prompt)}</p>${j.note ? `<p style="color:var(--warn)">${esc(j.note)}</p>` : ""}${j.error ? `<p class="err">${esc(j.error)}</p>` : ""}
       ${j.files.map((p) => (/\.(mp4|webm|mov)$/i.test(p) ? `<video controls playsinline preload="metadata" src="${media(p)}"></video>` : /\.(m4a|mp3|wav)$/i.test(p) ? `<audio controls src="${media(p)}"></audio>` : `<img class="out" src="${media(p)}">`)).join("")}</div>`).join("") + (st.jobs_omitted ? `<p class="empty">${st.jobs_omitted} older finished job${st.jobs_omitted > 1 ? "s" : ""} not shown; the files are in the gallery.</p>` : "") || `<p class="empty">Nothing queued yet.</p>`;
+  } else if (progSig !== renderStatus.progSig) {
+    renderStatus.progSig = progSig;
+    for (const j of jobs) {
+      const badge = $(`#jobs [data-progress="${CSS.escape(j.id)}"]`);
+      if (badge) badge.textContent = `${j.status}${j.progress ? " " + j.progress : ""}`;
+      const meter = $(`#jobs [data-meter="${CSS.escape(j.id)}"] i`);
+      if (meter) meter.style.width = `${parseInt(j.progress) || 4}%`;
+    }
   }
   estimate();
   return active;

@@ -2,6 +2,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, extname, join, posix, win32 } from "node:path";
+import { ffmpegBin, ffprobeBin } from "./ffmpeg.js";
 
 // Everything that differs between macOS, Windows and Linux lives here, so the rest of the code stays the same on all
 // three. macOS is the tested platform; the Windows and Linux branches are written to each system's own documented
@@ -15,8 +16,8 @@ export const BIN = IS_MAC ? "the Mac's Trash" : IS_WIN ? "the Recycle Bin" : "th
 
 export const FFMPEG_HINT = IS_MAC ? "brew install ffmpeg" : IS_WIN ? "winget install Gyan.FFmpeg" : "sudo apt install ffmpeg";
 
-export const FFMPEG = process.env.FLOW_MCP_FFMPEG ?? "ffmpeg";
-export const FFPROBE = process.env.FLOW_MCP_FFPROBE ?? "ffprobe";
+export const FFMPEG = ffmpegBin();
+export const FFPROBE = ffprobeBin();
 
 // The first line of `<tool> -version`, or undefined when it is not installed or does not run.
 export function toolVersion(tool: string): Promise<string | undefined> {

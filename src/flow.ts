@@ -9,6 +9,9 @@ import { markNotCharged, markSubmitted, parseCredits, persist, rememberMedia, ty
 import { armSubmitWatch, type SubmitReply } from "./submit-watch.js";
 import { commitFile, extensionOf } from "./commit-file.js";
 import { extractZip } from "./platform.js";
+import { assertAccount } from "./account.js";
+
+export { walkGrid } from "./flow/grid.js";
 
 export interface FlowState {
   url: string;
@@ -724,6 +727,7 @@ async function pressStart(
   }
   if (cover) throw new Error(`Flow's Start generation button is covered by ${cover}, so it was not pressed. Nothing was generated.`);
 
+  await assertAccount(page);
   const showing = await readNotices(page).catch(() => [] as string[]);
   const flagged = showing.find((t) => classifyNotice(t) === "account_flagged");
   if (flagged) throw new AccountFlaggedError(flagged);
@@ -3340,3 +3344,4 @@ export async function createProject(title?: string): Promise<{ id: string; url: 
   const shown = (await name.inputValue().catch(() => "")) || title || "";
   return { id, url: `https://flow.google.com/project/${id}`, title: shown };
 }
+

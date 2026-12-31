@@ -160,6 +160,16 @@ export async function startServer(core: OwnedCore): Promise<ServerRole> {
         const features = ["max_total_credits", "idempotency_key", "expected_seconds", "reconcile", "tasks", "dry_run"];
         return json(res, 200, { name: "flow-mcp", version: VERSION, pid: process.pid, busy: core.busy?.() ?? false, closing, no_spend: noSpend(), features });
       }
+      // A browser or other local page calling MCP over HTTP (FLOW_MCP_HTTP=1): needs both a local Origin and the
+      // bearer token, so nothing on another site can drive this process.
+      if (url.pathname === "/mcp") {
+        if (process.env.FLOW_MCP_HTTP !== "1") return json(res, 404, { error: "Not found." });
+        const origin = req.headers.origin;
+        const allowedOrigins = new Set([`http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`]);
+        if (origin && !allowedOrigins.has(origin)) return json(res, 403, { error: "Bad origin." });
+        if (req.headers.authorization !== `Bearer ${token}`) return json(res, 403, { error: "Missing or wrong bearer token." });
+        return json(res, 200, { name: "flow-mcp", version: VERSION });
+      }
       if (url.pathname === "/favicon.ico") return void res.writeHead(204).end();
       if (req.method === "GET" && url.pathname === "/") {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
@@ -185,7 +195,7 @@ export async function startServer(core: OwnedCore): Promise<ServerRole> {
       }
 
       const method = url.pathname.match(/^\/api\/(\w+)$/)?.[1] as keyof Core | undefined;
-      if (req.method === "POST" && method && typeof core[method] === "function") {
+      if (req.method === "POST" && method && Object.hasOwn(shapes, method) && typeof core[method] === "function") {
         const raw = (await readBody(req, 1024 * 1024)).toString() || "{}";
         const shape = (shapes as Record<string, z.ZodRawShape>)[method];
         const schema = (strictInputs as Record<string, z.ZodType>)[method] ?? (shape && z.object(shape));

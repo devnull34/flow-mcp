@@ -12,6 +12,81 @@ const run = promisify(execFile);
 const FFMPEG = process.env.FLOW_MCP_FFMPEG ?? "ffmpeg";
 const FFPROBE = process.env.FLOW_MCP_FFPROBE ?? "ffprobe";
 
+export interface FrameSig {
+  luma: number[];
+  grad: number[];
+}
+
+// Luma and gradient signature of a grey frame (any size), for comparing candidate seam frames without decoding video.
+export function frameSignature(gray: ArrayLike<number>, width: number, height: number): FrameSig {
+  const luma: number[] = [];
+  const grad: number[] = [];
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x;
+      luma.push(gray[i]);
+      const dx = x + 1 < width ? Math.abs(gray[i + 1] - gray[i]) : 0;
+      const dy = y + 1 < height ? Math.abs(gray[i + width] - gray[i]) : 0;
+      grad.push(dx + dy);
+    }
+  }
+  return { luma, grad };
+}
+
+// Lower is better: 0 = identical frames, 1 = as different as they can be.
+export function seamScore(a: FrameSig, b: FrameSig): number {
+  const n = Math.min(a.luma.length, b.luma.length);
+  if (!n || a.grad.length !== b.grad.length) return 1;
+  let dl = 0, dg = 0;
+  for (let i = 0; i < n; i++) {
+    dl += Math.abs(a.luma[i] - b.luma[i]);
+    dg += Math.abs(a.grad[i] - b.grad[i]);
+  }
+  return dl / (255 * n) + dg / (510 * n);
+}
+
+// Index of the candidate frame closest to the previous clip's last frame; -1 when there is nothing to compare.
+export function pickBestSeam(prev: FrameSig, candidates: FrameSig[]): number {
+  let best = -1, bestScore = Infinity;
+  candidates.forEach((c, i) => {
+    const s = seamScore(prev, c);
+    if (s < bestScore) {
+      bestScore = s;
+      best = i;
+    }
+  });
+  return best;
+}
+
+const SEAM_COLS = 32, SEAM_ROWS = 18;
+
+async function grayFrame(file: string, at: number): Promise<FrameSig | null> {
+  const { stdout } = await run(FFMPEG, [
+    "-v", "error", "-ss", Math.max(0, at).toFixed(3), "-i", file, "-frames:v", "1",
+    "-vf", `scale=${SEAM_COLS}:${SEAM_ROWS},format=gray`, "-f", "rawvideo", "-",
+  ], { encoding: "buffer", maxBuffer: 1 << 20 }).catch(() => ({ stdout: Buffer.alloc(0) }));
+  const b = stdout as unknown as Buffer;
+  return b.length === SEAM_COLS * SEAM_ROWS ? frameSignature(b, SEAM_COLS, SEAM_ROWS) : null;
+}
+
+// How many seconds to skip at the start of `clip` so it opens on the frame closest to the previous clip's last one.
+async function seamFrom(prev: string, prevEnd: number, clip: string, from: number, to: number, fps = 8): Promise<number | undefined> {
+  const last = await grayFrame(prev, prevEnd - 0.05);
+  if (!last) return undefined;
+  const span = Math.min(0.75, Math.max(0, to - from));
+  const candidates: FrameSig[] = [];
+  const times: number[] = [];
+  for (let t = from; t <= from + span + 1e-6; t += 1 / fps) {
+    const sig = await grayFrame(clip, t);
+    if (sig) {
+      candidates.push(sig);
+      times.push(t);
+    }
+  }
+  const best = pickBestSeam(last, candidates);
+  return best > 0 ? times[best] : undefined;
+}
+
 export interface AssembleOptions {
   dir: string;
   clips?: string[];
@@ -41,6 +116,9 @@ export interface AssembleOptions {
   // Hold the last frame this long at the end, fading to black over its last `fade` seconds.
   end_hold?: { seconds: number; fade?: number };
   size?: string;
+  // When consecutive clips overlap (a continuation that repeats a few frames of the one before), score their frames
+  // and start each clip on the closest match. Off by default: it adds ffmpeg passes per join.
+  auto_seam?: boolean;
 }
 
 interface ClipInfo {
@@ -393,9 +471,18 @@ async function render(o: AssembleOptions, out: string, output: string): ReturnTy
   // Trimming lives here, so a dead second at the start of a take or an awkward pause at its end never needs a
   // separate editor. The window is clamped to the clip, so a slightly long "to" is harmless.
   let infos = await Promise.all(clips.map(probe));
+  // Optional overlap trimming: each clip (with no explicit `from`) starts on the frame closest to the one before.
+  const seams: (number | undefined)[] = clips.map(() => undefined);
+  if (o.auto_seam && clips.length > 1) {
+    for (let i = 1; i < clips.length; i++) {
+      if (o.trims?.[i]?.from !== undefined) continue;
+      const prevEnd = Math.min(infos[i - 1].duration, o.trims?.[i - 1]?.to ?? infos[i - 1].duration);
+      seams[i] = await seamFrom(clips[i - 1], prevEnd, clips[i], 0, infos[i].duration).catch(() => undefined);
+    }
+  }
   const windows = clips.map((_, i) => {
     const t = o.trims?.[i];
-    const from = Math.min(Math.max(0, t?.from ?? 0), Math.max(0, infos[i].duration - 0.2));
+    const from = Math.min(Math.max(0, t?.from ?? seams[i] ?? 0), Math.max(0, infos[i].duration - 0.2));
     const to = Math.min(infos[i].duration, Math.max(from + 0.2, t?.to ?? infos[i].duration));
     const trimmed = from > 0.01 || to < infos[i].duration - 0.01;
     // A take's background noise can sit several dB above the clip before it, so the room "jumps" at the cut: volume

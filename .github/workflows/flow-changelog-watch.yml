@@ -1,0 +1,58 @@
+name: "Flow Changelog Watch"
+
+on:
+  schedule:
+    - cron: "0 8 * * *"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Check changelog
+        run: |
+          mkdir -p .github/cache
+          HASH_FILE=".github/cache/changelog.sha256"
+          URL="https://support.google.com/flow/answer/16526234"
+          
+          # Fetch content or release notes page
+          CURRENT_CONTENT=$(curl -sSL "$URL")
+          if [ -z "$CURRENT_CONTENT" ]; then
+            echo "Failed to fetch changelog URL."
+            exit 1
+          fi
+          
+          CURRENT_HASH=$(echo "$CURRENT_CONTENT" | sha256sum | awk '{print $1}')
+          PREV_HASH=""
+          if [ -f "$HASH_FILE" ]; then
+            PREV_HASH=$(cat "$HASH_FILE")
+          fi
+          
+          echo "Current hash: $CURRENT_HASH"
+          echo "Previous hash: $PREV_HASH"
+          
+          if [ "$CURRENT_HASH" != "$PREV_HASH" ]; then
+            echo "$CURRENT_HASH" > "$HASH_FILE"
+            echo "CHANGE_DETECTED=true" >> $GITHUB_ENV
+          else
+            echo "CHANGE_DETECTED=false" >> $GITHUB_ENV
+          fi
+
+      - name: Open GitHub Issue on Change
+        if: env.CHANGE_DETECTED == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh issue create --title "Google Flow Changelog Updated" --body "Google Flow public changelog or release notes page has changed. Please review https://support.google.com/flow/answer/16526234 for new updates and features."
