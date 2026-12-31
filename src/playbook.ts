@@ -7,6 +7,8 @@ export const PLAYBOOK = {
     "Call flow_wait repeatedly until finished is true; scenes run one at a time with 25-70 s pauses.",
     "To put the spoken words on screen: FIRST call flow_transcribe on the film (with `language`), show the user the words, flag anything that looks misheard (names especially, and words run together), propose the fixes, and wait for the user to confirm or correct them. Only then call flow_captions once, passing the agreed words as `text` (style bold for short-form, clean for subtitles).",
     "If an image batch finishes with \"still failed: scene ...\" in its note, call flow_retry with its job id: only those images are made again, under their own scene numbers.",
+    "A job with charged 'maybe' may have been paid for: call flow_reconcile with its id before anything else, and never make it again without the user's OK. Pass an idempotency_key with every paid call, so repeating it after a timeout cannot buy it twice.",
+    "An error with code BUSY means something else (running_tool) is using the Flow tab: wait, then call again. A `stopped` text means Flow warned about the account: relay it to the user and stop.",
     "No call blocks for more than about 45 s. A reply with still_working and a task_id means Flow is still busy with it: pass the task_id to flow_wait, and never repeat the call.",
   ],
   models: {

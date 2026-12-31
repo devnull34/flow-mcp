@@ -116,6 +116,19 @@ export async function getBrowser(): Promise<Browser> {
   return browser;
 }
 
+// The address of the open Flow tab, from Chrome's own tab list: nothing is attached, launched or touched. Undefined when
+// Chrome is not running or shows no Flow tab.
+export async function peekFlowUrl(): Promise<string | undefined> {
+  try {
+    const res = await fetch(`${CDP_URL}/json/list`, { signal: AbortSignal.timeout(1500) });
+    const tabs = (await res.json()) as { type: string; url: string }[];
+    const only = process.env.FLOW_MCP_TAB;
+    return tabs.find((t) => t.type === "page" && FLOW_HOSTS.test(t.url) && (!only || t.url.includes(only)))?.url;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function getFlowPage(): Promise<Page> {
   const b = await getBrowser();
   const context = b.contexts()[0];

@@ -194,7 +194,8 @@ agree on what is running. That API listens on 127.0.0.1 only and needs a per-run
 | `flow_generate` | Queue scenes: prompt, image or video, model, aspect, duration, resolution, variants, first/last frame, reference images, `max_credits` cap per scene, `max_total_credits` cap for the call |
 | `flow_wait` | Wait for jobs, or for the task id of a slow call; returns file paths and results. Answers within about 40 s, so call again until `finished` is true |
 | `flow_cancel` | Cancel a job that has not started |
-| `flow_retry` | Re-queue failed jobs with the same settings and file names (a failed tile is first retried inside Flow with its own free Retry button: `retries`, default 1). A job that was already submitted may have been charged, so it is skipped or refused until you have checked `flow_assets` and pass `force: true` |
+| `flow_retry` | Re-queue failed jobs with the same settings and file names (a failed tile is first retried inside Flow with its own free Retry button: `retries`, default 1). A job that was already submitted may have been charged, so it is skipped or refused until you have checked with `flow_reconcile` and pass `force: true`. Jobs left waiting by a restart are paused and start only when named; `resume: true` starts a queue that stopped because Flow warned about the account |
+| `flow_reconcile` | Find out what became of a job that may have been charged (`charged: "maybe"`): looks for its result by the id Flow gave it and downloads it, or lists the newest candidates to choose from. Free, and it never generates |
 | `flow_assets` | List images and videos already in the Flow project (usable as `asset:<title>`) |
 | `flow_download` | Download existing project media without regenerating. Free, including the 1080p / 2K upscale. A scene comes down as one stitched film. `collection` brings a whole Flow collection down as one ZIP of originals |
 | `flow_trash` | Move an image, video or scene in the Flow project to Flow's Trash, where it can be restored. Exact title only; refuses if two items share it; never deletes permanently |
@@ -211,6 +212,11 @@ agree on what is running. That API listens on 127.0.0.1 only and needs a per-run
 | `flow_captions` | Burn spoken-word captions into any video, landscape or vertical, in one of five styles, at any height and size, in normal, capital or lowercase letters, in about 100 languages; returns the transcript so a misheard word can be fixed and the call repeated (local whisper.cpp, Chrome and FFmpeg, no credits) |
 | `flow_transcribe` | Hear the words in any video or audio on your computer, with each word's start and end time (local whisper.cpp, free) |
 | `flow_assemble` | Join clips into one MP4 (a project's clips, or any you list, in order) with optional music and voiceover, and separate volume for the clips' own sound. A voiceover can also be built line by line (`voice_lines`), each line cut from a take and placed at its own moment, for narration timed to on-screen titles (local FFmpeg, no credits) |
+
+**Never paying twice:** every job is written to `~/.flow-mcp/jobs` before Start is pressed. After a restart nothing
+runs by itself: waiting jobs come back `paused`, and one that was under way comes back `interrupted` for
+`flow_reconcile`. Give `flow_generate`, `flow_edit`, `flow_extend` or `flow_continue` an `idempotency_key` and a
+repeated call returns the first job; `expected_seconds` stops `flow_extend` from lengthening a clip twice.
 
 **Continuity between shots:** `chain_previous` (this clip starts on the last frame of the previous
 one), `first_frame` + `last_frame` (animate between two stills you chose), `reference_images` (keep a

@@ -1,6 +1,6 @@
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { z } from "zod";
 import { assemble, voiceTrack } from "./assemble.js";
 import { GEMINI_VOICES, geminiKey, saveGeminiKey, speakWithGemini } from "./gemini.js";
@@ -8,8 +8,11 @@ import { KOKORO_DEFAULT_VOICE, KOKORO_MB, KOKORO_VOICES, kokoroReady, speakWithK
 import { extractFirstFrame, extractFrameAt, extractLastFrame } from "./chain.js";
 import { burnCaptions, captionedName, captionSetup, previewCaptions, transcribe } from "./captions.js";
 import { presenter } from "./presenter.js";
-import { CLASSIC_ASPECTS, IMAGE_ASPECTS, characterLook, createCharacter, createProject, downloadAsset, downloadCollection, trashAsset, editCharacter, getFlowState, listAssets, forgetCharacter, listCharacters, rememberCharacter, runAgentBatch, runContinue, runEdit, runExtend, runGeneration } from "./flow.js";
-import { CreditBudget, JobQueue, retryBlocked, type Job } from "./queue.js";
+import { CLASSIC_ASPECTS, IMAGE_ASPECTS, characterLook, createCharacter, createProject, downloadAsset, downloadCollection, trashAsset, editCharacter, endSubmission, findMedia, getFlowState, listAssets, peekFlowState, saveMedia, forgetCharacter, listCharacters, rememberCharacter, runAgentBatch, runContinue, runEdit, runExtend, runGeneration } from "./flow.js";
+import { CreditBudget, JobQueue, canRetry, retryBlocked, type Job } from "./queue.js";
+import { JobStore } from "./job-store.js";
+import { BusyError, NamedMutex } from "./mutex.js";
+import { AccountFlaggedError } from "./notice-watch.js";
 import { BIN, COMPUTER, moveToBin } from "./platform.js";
 import { TECHNIQUES, techniqueById } from "./techniques.js";
 
@@ -85,6 +88,13 @@ const sceneSchema = z.strictObject({
     .describe("Continue the previous scene in this call: its last frame becomes this scene's first frame. Not valid on the first scene or together with first_frame."),
 });
 
+const idempotency_key = z
+  .string()
+  .min(1)
+  .max(200)
+  .optional()
+  .describe("Any text of your own that names this one request. Calling again with the same key returns the job(s) already made instead of buying them twice, even after a restart (kept 30 days). Only a job that ended before anything was submitted is made anew. Use a new key for every new request.");
+
 // Raw shapes double as MCP input schemas and, wrapped in z.object, as HTTP body validators.
 const captionFields = {
   video: z.string().min(1).describe("Absolute path of the video to caption: any MP4 or MOV on this computer, such as a film made with flow_assemble."),
@@ -141,14 +151,17 @@ export const shapes = {
     // default 25: two "quote only" test clips with max_credits 0 were generated and charged (2026-12-16).
     max_credits: z.number().int().min(0).optional().describe("Safety cap for every scene that does not set its own (default 25). 0 = quote only, nothing is generated."),
     max_total_credits: z.number().int().min(0).optional().describe("Spending cap for the whole call: every submitted scene uses up its quote, and a scene that no longer fits (or whose quote cannot be read) is not started. Forced retries of these scenes count against it too."),
+    idempotency_key,
   },
   wait: {
     job_ids: z.array(z.string()).optional().describe("Job ids from a queued call, or the task_id of a call that answered still_working. Default: every queued job."),
     timeout_seconds: z.number().int().min(5).max(900).default(40).describe("An MCP call returns after at most 40 s whatever this says, so call again until finished is true."),
   },
   cancel: { job_id: z.string() },
+  reconcile: { job_id: z.string().describe("A job whose charged is 'maybe': interrupted, timed out, or failed after it was submitted.") },
   retry: {
-    job_ids: z.array(z.string()).optional().describe("Jobs to re-queue. Default: every failed job that is safe to run again; the others are listed under skipped."),
+    job_ids: z.array(z.string()).optional().describe("Jobs to re-queue. Default: every failed job that is safe to run again; the others are listed under skipped. Paused jobs (left waiting by a restart or a stopped queue) only start when named here."),
+    resume: z.boolean().default(false).describe("Start a queue that was stopped because Flow warned about the account. Only after the user has looked at the Flow window and said to go on. Paused jobs still have to be named in job_ids."),
     force: z.boolean().default(false).describe("Run the named job_ids again even though they were already submitted and may have been charged. Only after flow_assets shows the result is not in Flow, or when the user wants another paid take. Ignored without job_ids."),
   },
   assets: { kind: z.enum(["image", "video", "scene"]).optional() },
@@ -360,6 +373,7 @@ export const shapes = {
     acknowledge_cost: z
       .literal(true)
       .describe("Must be true. Flow shows no quote for edits, so max_credits cannot protect you: a 4 s clip cost 20 credits when measured. The real cost is reported on the finished job."),
+    idempotency_key,
     download_quality: z.enum(["original", "upscaled"]).optional(),
   },
   extend: {
@@ -371,6 +385,8 @@ export const shapes = {
       .describe("What happens next, as one continuous moment: who does what, any spoken line in quotes at the moment it is said. 'Continue the scene seamlessly for N seconds' and 'keep the same characters, style and lighting' are added unless the prompt already says so."),
     seconds: z.number().int().min(3).max(10).default(8).describe("How many seconds to add, 3 to 10 per extension."),
     max_credits: z.number().int().min(0).default(25).describe("Safety cap: nothing is generated if Flow quotes more than this. 1 credit a second on a 360p clip, 3 on a 720p one: 10 s at 720p is 30, above the default."),
+    expected_seconds: z.number().min(1).max(600).optional().describe("How long the clip should be in all after this extension, e.g. 14 for a 6 s clip plus 8. If it is already that long, nothing is generated: that stops a repeated call from extending it twice."),
+    idempotency_key,
     download_quality: z.enum(["original", "upscaled"]).optional(),
   },
   continue_shot: {
@@ -392,6 +408,7 @@ export const shapes = {
     acknowledge_cost: z
       .literal(true)
       .describe("Must be true. Agent mode shows no credit quote before it runs, so max_credits cannot protect you; the real cost is reported on the finished job."),
+    idempotency_key,
     download_quality: z.enum(["original", "upscaled"]).optional(),
     force: z
       .boolean()
@@ -461,7 +478,7 @@ export const strictInputs = {
 
 type Args<K extends keyof typeof shapes> = z.infer<z.ZodObject<(typeof shapes)[K]>>;
 
-export const jobView = ({ id, status, params, files, attempts, credits, quoted_credits, spent_credits, phase, submitted, charged, next_action, progress, note, error, failed_scenes }: Job) => ({
+export const jobView = ({ id, status, params, files, attempts, credits, quoted_credits, spent_credits, phase, submitted, charged, next_action, progress, note, error, failed_scenes, media_ids, notice, idempotency_key }: Job) => ({
   id,
   status,
   project: params.output_dir,
@@ -480,6 +497,9 @@ export const jobView = ({ id, status, params, files, attempts, credits, quoted_c
   note,
   error,
   failed_scenes,
+  media_ids,
+  notice,
+  idempotency_key,
 });
 
 // One implementation runs in whichever process owns the Flow tab; the other process talks to it over HTTP (remote.ts).
@@ -489,6 +509,7 @@ export interface Core {
   wait(a: Args<"wait">): Promise<unknown>;
   cancel(a: Args<"cancel">): Promise<unknown>;
   retry(a: Args<"retry">): Promise<unknown>;
+  reconcile(a: Args<"reconcile">): Promise<unknown>;
   assets(a: Args<"assets">): Promise<unknown>;
   download(a: Args<"download">): Promise<unknown>;
   assemble(a: Args<"assemble">): Promise<unknown>;
@@ -533,10 +554,39 @@ export const VOICES = [
   { name: "Iapetus", description: "male, clear, mid-low pitch" },
 ];
 
-const BUSY = "A generation is running in the Flow tab. Wait for it to finish (flow_wait), then retry.";
-
 export class LocalCore implements Core {
-  private queue: JobQueue = new JobQueue(async (job) => {
+  private tab = new NamedMutex();
+  // The job flow_reconcile is looking for right now: it must not be run again meanwhile.
+  private reconciling?: string;
+  private media = { find: findMedia, save: saveMedia };
+  private queue: JobQueue = new JobQueue((job) => this.tab.run(`job:${job.id}`, () => this.runJob(job).finally(endSubmission)), new JobStore());
+
+  // Called once, by the process that owns the Flow tab (server.ts): brings back the jobs of an earlier run.
+  restore(): void {
+    this.queue.restore();
+  }
+
+  // Everything that drives the Flow tab outside the queue. Refuses at once when something else has it.
+  private async onTab<T>(tool: string, work: () => Promise<T>): Promise<T> {
+    return this.tab.tryRun(tool, async () => {
+      try {
+        return await work();
+      } catch (err) {
+        if (err instanceof AccountFlaggedError) this.queue.stop(err.message);
+        throw err;
+      } finally {
+        endSubmission();
+      }
+    });
+  }
+
+  // The answer for an idempotency key that already has its job.
+  private reuse(key: string | undefined) {
+    const job = this.queue.byKey(key);
+    return job && { output_dir: job.params.output_dir, reused: [job.id], jobs: [jobView(job)] };
+  }
+
+  private async runJob(job: Job): Promise<string[]> {
     const { chain_from, reference_from } = job.params;
     if (reference_from) {
       const still = this.queue.get(reference_from)?.files.find((f) => /\.(jpe?g|png|webp)$/i.test(f));
@@ -562,14 +612,19 @@ export class LocalCore implements Core {
     if (job.params.edit_asset) return runEdit(job);
     if (job.params.extend_asset) return runExtend(job);
     return runGeneration(job);
-  });
-
-  async status({ detailed }: Args<"status">) {
-    const flow = await getFlowState(detailed && !this.queue.busy);
-    return { flow, pacing: this.queue.pausedReason, output_root: OUTPUT_ROOT, jobs: this.queue.list().map(jobView) };
   }
 
-  async generate({ project, scenes, max_credits, max_total_credits }: Args<"generate">) {
+  // The plan and credits need the tab, so they are only read when nothing else is using it.
+  async status({ detailed }: Args<"status">) {
+    const read = !detailed || !this.tab.free ? undefined : await this.onTab("flow_status", () => getFlowState(true)).catch((err) => {
+      if (err instanceof BusyError) return undefined;
+      throw err;
+    });
+    const flow = read ?? (await peekFlowState());
+    return { flow, tab_used_by: this.tab.running, pacing: this.queue.pausedReason, stopped: this.queue.stopped ?? undefined, output_root: OUTPUT_ROOT, jobs: this.queue.recent().map(jobView) };
+  }
+
+  async generate({ project, scenes, max_credits, max_total_credits, idempotency_key }: Args<"generate">) {
     const invalid = scenes.findIndex((s, i) => s.chain_previous && (i === 0 || s.first_frame || s.type === "image"));
     if (invalid >= 0) {
       throw new Error(`Scene ${invalid + 1}: chain_previous needs a preceding video scene in the same call and cannot be combined with first_frame.`);
@@ -590,9 +645,10 @@ export class LocalCore implements Core {
     const output_dir = projectDir(project);
     // Continue numbering after whatever is already on disk or queued, so reruns never overwrite earlier scenes.
     const onDisk = existsSync(output_dir) ? readdirSync(output_dir).map((f) => Number(f.match(/^scene-(\d+)/)?.[1] ?? 0)) : [];
-    const queued = this.queue.list().filter((j) => j.params.output_dir === output_dir).map((j) => Number(j.params.file_stem.match(/\d+/)?.[0] ?? 0));
+    const queued = this.queue.recent().filter((j) => j.params.output_dir === output_dir).map((j) => Number(j.params.file_stem.match(/\d+/)?.[0] ?? 0));
     const offset = Math.max(0, ...onDisk, ...queued);
     const jobs: Job[] = [];
+    const reused: string[] = [];
     const budget = max_total_credits === undefined ? undefined : new CreditBudget(max_total_credits);
     for (const [i, { chain_previous, reference_previous, technique, outfit, on_screen_text, ...scene }] of scenes.entries()) {
       const phrase = technique ? techniqueById(technique)!.phrase : "";
@@ -620,6 +676,13 @@ export class LocalCore implements Core {
       const inherit = reference_previous
         ? " Match the previous image exactly for the subject's appearance, colour palette, lighting and rendering style; this is the same scene a moment later."
         : "";
+      const key = idempotency_key && `${idempotency_key}#${i + 1}`;
+      const existing = this.queue.byKey(key);
+      if (existing) {
+        jobs.push(existing);
+        reused.push(existing.id);
+        continue;
+      }
       jobs.push(
         this.queue.add({
           ...scene,
@@ -630,14 +693,14 @@ export class LocalCore implements Core {
           reference_from: reference_previous ? jobs[i - 1].id : undefined,
           output_dir,
           file_stem: `scene-${String(offset + i + 1).padStart(2, "0")}`,
-        }),
+        }, key),
       );
     }
-    return { output_dir, jobs: jobs.map(jobView) };
+    return { output_dir, ...(reused.length ? { reused } : {}), jobs: jobs.map(jobView) };
   }
 
   async wait({ job_ids, timeout_seconds }: Args<"wait">) {
-    const pick = () => (job_ids ? job_ids.map((id) => this.queue.get(id)).filter((j): j is Job => Boolean(j)) : this.queue.list());
+    const pick = () => (job_ids ? job_ids.map((id) => this.queue.get(id)).filter((j): j is Job => Boolean(j)) : this.queue.recent());
     const deadline = Date.now() + timeout_seconds * 1000;
     while (Date.now() < deadline && pick().some((j) => j.status === "queued" || j.status === "running")) {
       await new Promise((r) => setTimeout(r, 3000));
@@ -646,6 +709,7 @@ export class LocalCore implements Core {
     return {
       finished: jobs.every((j) => j.status !== "queued" && j.status !== "running"),
       pacing: this.queue.pausedReason,
+      stopped: this.queue.stopped ?? undefined,
       jobs: jobs.map(jobView),
     };
   }
@@ -656,8 +720,14 @@ export class LocalCore implements Core {
     return jobView(job);
   }
 
-  async retry({ job_ids, force }: Args<"retry">) {
-    const ids = job_ids ?? this.queue.list().filter((j) => j.status === "failed" || j.failed_scenes?.length).map((j) => j.id);
+  async retry({ job_ids, force, resume }: Args<"retry">) {
+    if (resume) {
+      this.queue.resume();
+      const paused = this.queue.recent().filter((j) => j.status === "paused");
+      if (!job_ids) return { resumed: true, retried: [], skipped: paused.map((j) => ({ id: j.id, reason: "paused: name it in job_ids to start it" })), jobs: [] };
+    }
+    this.queue.assertNotStopped();
+    const ids = job_ids ?? this.queue.recent().filter((j) => j.status === "failed" || j.status === "interrupted" || j.failed_scenes?.length).map((j) => j.id);
     const jobs: Job[] = [];
     const skipped: { id: string; reason: string }[] = [];
     // The failed images of a finished batch are free and known to be missing, so only a batch that did cost something
@@ -666,13 +736,14 @@ export class LocalCore implements Core {
     const reasonFor = (id: string): string | undefined => {
       const job = this.queue.get(id);
       if (!job) return "no such job";
-      if (job.status !== "failed" && job.status !== "cancelled" && !(job.status === "done" && job.failed_scenes?.length)) return `nothing to retry: it is ${job.status}`;
+      if (this.reconciling === id) return "flow_reconcile is looking for its result right now";
+      if (!canRetry(job) && !(job.status === "done" && job.failed_scenes?.length)) return `nothing to retry: it is ${job.status}`;
       return force && job_ids ? undefined : blockedBy(job);
     };
     // Jobs named by hand: refuse before any of them is queued, so half a list never runs.
     const unsafe = (job_ids ?? []).filter((id) => {
       const job = this.queue.get(id);
-      return !force && job && (job.status === "failed" || job.status === "cancelled" || job.failed_scenes?.length) && blockedBy(job);
+      return !force && job && (canRetry(job) || job.failed_scenes?.length) && blockedBy(job);
     });
     if (unsafe.length) throw new Error(`${unsafe.map((id) => reasonFor(id)).join(" ")} Nothing was queued.`);
     for (const id of ids) {
@@ -709,14 +780,53 @@ export class LocalCore implements Core {
     return { retried: jobs.map((j) => j.id), skipped, jobs: jobs.map(jobView) };
   }
 
+  // Finds out what became of a job that may have been charged. Only looks and downloads: it never generates, and never
+  // decides by itself which clip is the right one unless Flow's own id says so.
+  async reconcile({ job_id }: Args<"reconcile">) {
+    const job = this.queue.get(job_id);
+    if (!job) throw new Error(`No job with id ${job_id}. Use flow_status to list jobs.`);
+    if (job.status === "done") return { reconciled: true, job: jobView(job) };
+    if (job.status === "queued" || job.status === "running") throw new Error(`Job ${job_id} is ${job.status}, so there is nothing to look for yet. Use flow_wait.`);
+    if (!retryBlocked(job)) throw new Error(`Job ${job_id} was never submitted to Flow, so nothing was charged and there is nothing to find. flow_retry runs it.`);
+    return this.onTab("flow_reconcile", () => {
+      this.reconciling = job_id;
+      return this.findResult(job).finally(() => (this.reconciling = undefined));
+    });
+  }
+
+  private async findResult(job: Job) {
+    const { params } = job;
+    const ids = job.media_ids ?? [];
+    const { matches, candidates, project, note } = await this.media.find(ids, params.type);
+    if (matches.length) {
+      mkdirSync(params.output_dir, { recursive: true });
+      const files = await this.media.save(matches, params.type, join(params.output_dir, params.file_stem), params.download_quality);
+      if (matches.length < ids.length) job.note = [job.note, `${matches.length} of ${ids.length} results found in Flow`].filter(Boolean).join(" · ");
+      this.queue.resolve(job, files);
+      return { reconciled: true, job: jobView(job) };
+    }
+    const elsewhere = job.flow_project && project && job.flow_project !== project ? `This job ran in another Flow project (https://flow.google.com/project/${job.flow_project}): open that one in the Flow window and call this again.` : undefined;
+    const batch = params.agent_scenes ? `Images of a batch may be in the Flow collection "${basename(params.output_dir)}-${job.id}": flow_download with collection fetches them.` : undefined;
+    const extended = params.extend_asset ? `An extension lands in the clip itself ("${params.extend_asset}"): download it and check its length.` : undefined;
+    return {
+      reconciled: false,
+      reason: note ?? elsewhere ?? (ids.length ? "None of the ids Flow gave this job is in the open project." : "Flow gave no id for this job's result, so it cannot be told apart for certain."),
+      next: [batch, extended, "Nothing was picked, downloaded or generated. Show the user these candidates: flow_download fetches the right one for free, then flow_cancel closes this job. Only if it is not there, flow_retry with force: true makes it again."].filter(Boolean).join(" "),
+      candidates: candidates.map(({ name, kind }) => ({ name, kind })),
+      job: jobView(job),
+    };
+  }
+
   async assets({ kind }: Args<"assets">) {
-    if (this.queue.busy) throw new Error(BUSY);
-    return (await listAssets()).filter((a) => !kind || a.kind === kind).map(({ name, kind }) => ({ name, kind }));
+    return (await this.onTab("flow_assets", listAssets)).filter((a) => !kind || a.kind === kind).map(({ name, kind }) => ({ name, kind }));
   }
 
   async download({ project, assets, quality, collection }: Args<"download">) {
-    if (this.queue.busy) throw new Error(BUSY);
     if (!assets.length && !collection) throw new Error("Name the assets to download, or a collection.");
+    return this.onTab("flow_download", () => this.downloadAll(project, assets, quality, collection));
+  }
+
+  private async downloadAll(project: string, assets: string[], quality: "original" | "upscaled", collection?: string) {
     const dir = projectDir(project);
     mkdirSync(dir, { recursive: true });
     const files: string[] = collection ? await downloadCollection(collection, dir) : [];
@@ -769,7 +879,7 @@ export class LocalCore implements Core {
 
   private nextStem(output_dir: string, prefix: string): string {
     const onDisk = existsSync(output_dir) ? readdirSync(output_dir).map((f) => Number(f.match(new RegExp(`^${prefix}-(\\d+)`))?.[1] ?? 0)) : [];
-    const queued = this.queue.list().filter((j) => j.params.output_dir === output_dir && j.params.file_stem.startsWith(prefix)).map((j) => Number(j.params.file_stem.match(/\d+/)?.[0] ?? 0));
+    const queued = this.queue.recent().filter((j) => j.params.output_dir === output_dir && j.params.file_stem.startsWith(prefix)).map((j) => Number(j.params.file_stem.match(/\d+/)?.[0] ?? 0));
     return `${prefix}-${String(Math.max(0, ...onDisk, ...queued) + 1).padStart(2, "0")}`;
   }
 
@@ -799,31 +909,37 @@ export class LocalCore implements Core {
     return { output_dir, jobs: [jobView(job)] };
   }
 
-  async edit({ project, asset, prompt, download_quality }: Args<"edit">) {
+  async edit({ project, asset, prompt, download_quality, idempotency_key }: Args<"edit">) {
+    const earlier = this.reuse(idempotency_key);
+    if (earlier) return earlier;
     const output_dir = projectDir(project);
-    const job = this.queue.add({ prompt, type: "video", max_credits: 0, edit_asset: asset, download_quality, output_dir, file_stem: this.nextStem(output_dir, "edit") });
+    const job = this.queue.add({ prompt, type: "video", max_credits: 0, edit_asset: asset, download_quality, output_dir, file_stem: this.nextStem(output_dir, "edit") }, idempotency_key);
     return { output_dir, jobs: [jobView(job)] };
   }
 
   // Lengthens a clip with Flow's own Extend, which continues it seamlessly in the same tile. The prompt is framed the way
   // that worked in the user's own tests: "Continue the scene seamlessly for N seconds ... Keep the same ... style".
-  async extend({ project, asset, prompt, seconds, max_credits, download_quality }: Args<"extend">) {
+  async extend({ project, asset, prompt, seconds, max_credits, expected_seconds, download_quality, idempotency_key }: Args<"extend">) {
+    const earlier = this.reuse(idempotency_key);
+    if (earlier) return earlier;
     const output_dir = projectDir(project);
     const body = prompt.trim().replace(/\.?$/, ".");
     const opening = /^\s*continue\b/i.test(body) ? "" : `Continue the scene seamlessly for ${seconds} seconds, picking up exactly where the clip ends. `;
     const keep = /\b(keep|maintain)\b[^.]*\b(same|style|look)\b/i.test(body) ? "" : " Keep the same characters, look, style, lighting and camera as the clip so far.";
     const text = `NO SUBTITLES, NO CAPTIONS, NO TEXT OF ANY KIND ON SCREEN. ${opening}${body}${keep} NO TEXT ON SCREEN: never add subtitles, captions, titles, speech transcripts, words or letters anywhere in the picture, at any moment; any speech is heard only, never written.`;
-    const job = this.queue.add({ prompt: text, type: "video", max_credits, duration: seconds, extend_asset: asset, download_quality, output_dir, file_stem: this.nextStem(output_dir, "extend") });
+    const job = this.queue.add({ prompt: text, type: "video", max_credits, duration: seconds, extend_asset: asset, expected_seconds, download_quality, output_dir, file_stem: this.nextStem(output_dir, "extend") }, idempotency_key);
     return { output_dir, jobs: [jobView(job)] };
   }
 
   // Flow's composer takes a start frame OR a character, never both; agent mode takes both, so this goes that way.
-  async continue_shot({ project, from_asset, prompt, attach, aspect_ratio, mode, download_quality, force }: Args<"continue_shot">) {
+  async continue_shot({ project, from_asset, prompt, attach, aspect_ratio, mode, download_quality, force, idempotency_key }: Args<"continue_shot">) {
+    const earlier = this.reuse(idempotency_key);
+    if (earlier) return earlier;
     // A lost queue entry is not proof that nothing ran: when the owner process is replaced mid-job the job vanishes
     // while Flow carries on and charges for it. Re-running then spends twice, which is exactly what happened on
     // 2026-09-20. Flow's own grid is the only honest record, so ask it before starting another paid generation.
     if (!force) {
-      const recent = (await listAssets()).slice(0, 6).filter((a) => a.kind === "video");
+      const recent = (await this.onTab("flow_continue", listAssets)).slice(0, 6).filter((a) => a.kind === "video");
       const source = from_asset.toLowerCase();
       const echo = recent.find((a) => {
         const n = a.name.toLowerCase();
@@ -848,7 +964,7 @@ export class LocalCore implements Core {
       download_quality,
       output_dir,
       file_stem: this.nextStem(output_dir, "shot"),
-    });
+    }, idempotency_key);
     return { output_dir, jobs: [jobView(job)] };
   }
 
@@ -864,20 +980,18 @@ export class LocalCore implements Core {
   }
 
   async trash({ name }: Args<"trash">) {
-    if (this.queue.busy) throw new Error(BUSY);
-    return trashAsset(name);
+    return this.onTab("flow_trash", () => trashAsset(name));
   }
 
   async new_project({ title }: Args<"new_project">) {
-    if (this.queue.busy) throw new Error(BUSY);
-    const made = await createProject(title);
+    const made = await this.onTab("flow_new_project", () => createProject(title));
     return { ...made, note: "The Flow window now has this empty project open; every generation goes into it. Characters belong to a project, so make them again here." };
   }
 
   async character(a: Args<"character">) {
-    if (this.queue.busy) throw new Error(BUSY);
     if (!a.image && !a.describe) throw new Error("Pass either `describe` (Flow draws the portrait) or `image`.");
-    const made = await createCharacter(a);
+    if (!a.image) this.queue.assertNotStopped(); // drawing the portrait is a generation too
+    const made = await this.onTab("flow_character", () => createCharacter(a));
     // Every scene quotes the saved description in its character lock, so a character made from a picture must not
     // inherit an older description saved under the same name: it described someone else (a "Maya" with a ponytail and
     // a mustard sweater, when the new picture showed loose hair and a grey tee).
@@ -888,8 +1002,8 @@ export class LocalCore implements Core {
   }
 
   async character_edit({ name, change, look }: Args<"character_edit">) {
-    if (this.queue.busy) throw new Error(BUSY);
-    const out = await editCharacter(name, change);
+    if (change) this.queue.assertNotStopped();
+    const out = await this.onTab("flow_character_edit", () => editCharacter(name, change));
     // Every scene that references the character quotes this description in its character lock, so it has to describe
     // the NEW look - "deep navy coat" left in it would argue with a portrait whose coat is now red.
     if (look) rememberCharacter(name, look);
@@ -898,8 +1012,7 @@ export class LocalCore implements Core {
   }
 
   async characters() {
-    if (this.queue.busy) throw new Error(BUSY);
-    return (await listCharacters()).map((name) => ({ name, use_as: `asset:${name}` }));
+    return (await this.onTab("flow_characters", listCharacters)).map((name) => ({ name, use_as: `asset:${name}` }));
   }
 
   // Panel only: deliberately NOT registered as an MCP tool, so a key typed into Flow Studio never reaches Claude.

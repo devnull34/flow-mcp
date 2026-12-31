@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative } from "node:path";
 import { HOME_DIR } from "./chrome.js";
 import { captionPreviewHere, captionSetupHere, captionsHere, narrateHere, presenterHere, transcribeHere, voicesHere, type Core } from "./core.js";
+import { BusyError } from "./mutex.js";
 import { stageCopy } from "./flow.js";
 import { PORT, TOKEN_FILE } from "./server.js";
 
@@ -52,28 +53,34 @@ async function call(method: string, args: unknown): Promise<unknown> {
     headers: { "content-type": "application/json", "x-flow-token": readFileSync(TOKEN_FILE, "utf8").trim() },
     body: JSON.stringify(args ?? {}),
   });
-  const data = (await res.json()) as { error?: string };
+  const data = (await res.json()) as { error?: string; code?: string; running_tool?: string };
+  if (data.code === "BUSY") throw new BusyError(data.running_tool ?? "another tool");
   if (!res.ok) throw new Error(data.error ?? `flow-mcp owner process answered ${res.status}`);
   return data;
 }
 
 // The owner process can be a release behind, and older ones drop fields they do not know: a spending cap would vanish
-// without a word. So a call that sets one is only handed to an owner that says it keeps it.
-async function generate(a: unknown): Promise<unknown> {
-  if ((a as { max_total_credits?: number }).max_total_credits !== undefined) {
-    const health = (await fetch(`http://127.0.0.1:${PORT}/api/health`).then((r) => r.json())) as { features?: string[] };
-    if (!health.features?.includes("max_total_credits")) {
-      throw new Error("The flow-mcp process that owns the Flow tab runs an older version without max_total_credits. Nothing was queued. Restart the app that started it, or leave max_total_credits out.");
-    }
+// without a word. So a call that sets one of these is only handed to an owner that says it keeps it.
+async function needs(feature: string): Promise<void> {
+  const health = (await fetch(`http://127.0.0.1:${PORT}/api/health`).then((r) => r.json())) as { features?: string[] };
+  if (!health.features?.includes(feature)) {
+    throw new Error(`The flow-mcp process that owns the Flow tab runs an older version without ${feature}. Nothing was queued. Restart the app that started it${feature === "reconcile" ? "" : `, or leave ${feature} out`}.`);
   }
-  return call("generate", stageFiles(a));
+}
+
+async function paid(method: string, a: unknown): Promise<unknown> {
+  for (const field of ["max_total_credits", "idempotency_key", "expected_seconds"]) {
+    if ((a as Record<string, unknown>)[field] !== undefined) await needs(field);
+  }
+  return call(method, stageFiles(a));
 }
 
 export class RemoteCore implements Core {
   status = (a: unknown) => call("status", a);
-  generate = generate;
+  generate = (a: unknown) => paid("generate", a);
   cancel = (a: unknown) => call("cancel", a);
   retry = (a: unknown) => call("retry", a);
+  reconcile = (a: unknown) => needs("reconcile").then(() => call("reconcile", a));
   assets = (a: unknown) => call("assets", a);
   download = (a: unknown) => call("download", a);
   assemble = (a: unknown) => call("assemble", a);
@@ -85,12 +92,12 @@ export class RemoteCore implements Core {
   character = (a: unknown) => call("character", stageFiles(a));
   characters = () => call("characters", {});
   character_edit = (a: unknown) => call("character_edit", a);
-  edit = (a: unknown) => call("edit", a);
-  extend = (a: unknown) => call("extend", a);
+  edit = (a: unknown) => paid("edit", a);
+  extend = (a: unknown) => paid("extend", a);
   trash = (a: unknown) => call("trash", a);
   discard = (a: unknown) => call("discard", a);
   set_key = (a: unknown) => call("set_key", a);
-  continue_shot = (a: unknown) => call("continue_shot", stageFiles(a));
+  continue_shot = (a: unknown) => paid("continue_shot", a);
   agent = (a: unknown) => call("agent", stageFiles(a));
   outputs = () => call("outputs", {});
   // Captions, like narration, run here: they never touch the Flow Chrome.

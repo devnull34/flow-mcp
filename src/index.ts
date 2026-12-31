@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { LocalCore, shapes, strictInputs, type Core } from "./core.js";
+import { BusyError } from "./mutex.js";
 import { PLAYBOOK } from "./playbook.js";
 import { RemoteCore } from "./remote.js";
 import { PORT, startServer } from "./server.js";
@@ -21,7 +22,7 @@ const reply = async (work: Promise<unknown>, extra: object = {}): Promise<ToolRe
     const body = Array.isArray(data) ? data : { ...(data as object), ...extra };
     return { content: [{ type: "text", text: JSON.stringify(body, null, 2) }] };
   } catch (err) {
-    return { content: [{ type: "text", text: JSON.stringify({ error: err instanceof Error ? err.message : String(err) }, null, 2) }], isError: true };
+    return { content: [{ type: "text", text: JSON.stringify({ error: err instanceof Error ? err.message : String(err), ...(err instanceof BusyError ? { code: err.code, running_tool: err.running_tool } : {}) }, null, 2) }], isError: true };
   }
 };
 
@@ -89,7 +90,7 @@ server.registerTool(
   {
     title: "Flow status",
     description:
-      "Check the Flow Chrome session (signed in, project open, plan, credits left) and the generation queue. Call this first; it says what the user must fix before generating, and returns the prompt playbook.",
+      "Check the Flow Chrome session (signed in, project open, plan, credits left) and the generation queue. The plan and credits are only read while nothing else is using the Flow tab (flow.passive is true when they were skipped). stopped means Flow warned about the account and nothing will run until the user has looked. Call this first; it says what the user must fix before generating, and returns the prompt playbook.",
     inputSchema: shapes.status,
     annotations: { readOnlyHint: true, openWorldHint: true },
   },
@@ -124,7 +125,7 @@ server.registerTool(
   "flow_cancel",
   {
     title: "Cancel a queued Flow job",
-    description: "Cancel a job that has not started yet. A running generation cannot be cancelled.",
+    description: "Cancel a job that has not started yet, or close an interrupted one after checking what became of it. A running generation cannot be cancelled.",
     inputSchema: shapes.cancel,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
   },
@@ -135,7 +136,7 @@ server.registerTool(
   "flow_retry",
   {
     title: "Retry failed Flow jobs",
-    description: "Put failed jobs back in the queue with the same settings and file names (default: all failed jobs that are safe to run again). A job that was already submitted (charged is 'maybe' or 'yes') is refused, because it may have been paid for and finished in Flow: check flow_assets and fetch it with flow_download first, and pass force: true only after that. Returns retried and skipped (with the reason). Scenes already retry once on their own when Flow reports a failure. An image batch that finished with some images still failed (its job lists failed_scenes) is not run again whole: only those images are made again, saved under their own scene numbers.",
+    description: "Put failed jobs back in the queue with the same settings and file names (default: all failed jobs that are safe to run again). A job that was already submitted (charged is 'maybe' or 'yes') is refused, because it may have been paid for and finished in Flow: call flow_reconcile first, and pass force: true only when the result is not in Flow. Jobs left waiting by a restart are paused and start only when named here. Returns retried and skipped (with the reason). Scenes already retry once on their own when Flow reports a failure. An image batch that finished with some images still failed (its job lists failed_scenes) is not run again whole: only those images are made again, saved under their own scene numbers.",
     inputSchema: strictInputs.retry,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
@@ -143,10 +144,22 @@ server.registerTool(
 );
 
 server.registerTool(
+  "flow_reconcile",
+  {
+    title: "Find out what became of an uncertain job",
+    description:
+      "For a job whose charged is 'maybe' (interrupted by a restart, timed out, or failed after it was submitted): looks for its result in the open Flow project by the id Flow gave it, and when it is there downloads it and marks the job done. Free: it never generates. Without an exact id match it picks nothing and returns the newest candidates for the user to choose from.",
+    inputSchema: shapes.reconcile,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  },
+  (args) => reply(patient("flow_reconcile", core.reconcile(args))),
+);
+
+server.registerTool(
   "flow_assets",
   {
     title: "List project media",
-    description: "List the images and videos in the open Flow project (title and kind). Titles can be used as 'asset:<title>' in flow_generate or with flow_download.",
+    description: "List the images and videos in the open Flow project (title and kind). Answers BUSY with running_tool when something else is using the Flow tab. Titles can be used as 'asset:<title>' in flow_generate or with flow_download.",
     inputSchema: shapes.assets,
     annotations: { readOnlyHint: true, openWorldHint: true },
   },
@@ -182,7 +195,7 @@ server.registerTool(
   {
     title: "Edit an existing video",
     description:
-      "Video-to-video edit of a clip already in the Flow project (relight, change weather/background, remove or restyle objects) using Flow's edit view. Queued like a generation; use flow_wait for the file. Spends credits without a prior quote (about 20 for a 4 s clip), so ask the user before calling.",
+      "Video-to-video edit of a clip already in the Flow project (relight, change weather/background, remove or restyle objects) using Flow's edit view. The clip is found by its exact title, or by a start only one title has. Queued like a generation; use flow_wait for the file. Spends credits without a prior quote (about 20 for a 4 s clip), so ask the user before calling.",
     inputSchema: strictInputs.edit,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },

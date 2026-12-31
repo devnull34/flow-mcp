@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { CACHE_DIR as CAPTIONS_DIR } from "./captions.js";
 import { HOME_DIR } from "./chrome.js";
+import { BusyError } from "./mutex.js";
 import { OUTPUT_ROOT, shapes, strictInputs, type Core } from "./core.js";
 
 export const PORT = Number(process.env.FLOW_MCP_PORT ?? 8787);
@@ -76,7 +77,7 @@ export type ServerRole = "owner" | "client" | "none";
 
 // Serves the Studio panel and a JSON API on localhost. Returns "client" when another flow-mcp process already
 // owns the port (that process owns the Flow tab and the queue), "none" when the port is taken by something else.
-export async function startServer(core: Core): Promise<ServerRole> {
+export async function startServer(core: Core & { restore?: () => void }): Promise<ServerRole> {
   mkdirSync(UPLOAD_DIR, { recursive: true });
   const token = randomBytes(24).toString("hex");
   const allowedHosts = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`]);
@@ -87,7 +88,7 @@ export async function startServer(core: Core): Promise<ServerRole> {
       if (!allowedHosts.has(req.headers.host ?? "")) return json(res, 403, { error: "Bad host." });
       const url = new URL(req.url ?? "/", `http://${req.headers.host}`);
 
-      if (req.method === "GET" && url.pathname === "/api/health") return json(res, 200, { name: "flow-mcp", features: ["max_total_credits"] });
+      if (req.method === "GET" && url.pathname === "/api/health") return json(res, 200, { name: "flow-mcp", features: ["max_total_credits", "idempotency_key", "expected_seconds", "reconcile"] });
       if (url.pathname === "/favicon.ico") return void res.writeHead(204).end();
       if (req.method === "GET" && url.pathname === "/") {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
@@ -118,13 +119,18 @@ export async function startServer(core: Core): Promise<ServerRole> {
     } catch (err) {
       if (res.headersSent) return void res.destroy();
       const message = err instanceof z.ZodError ? err.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") : err instanceof Error ? err.message : String(err);
+      if (err instanceof BusyError) return json(res, 409, { error: message, code: err.code, running_tool: err.running_tool });
       json(res, 400, { error: message });
     }
   });
 
   const listening = await new Promise<boolean>((ok) => {
     server.once("error", () => ok(false));
-    server.listen(PORT, "127.0.0.1", () => ok(true));
+    server.listen(PORT, "127.0.0.1", () => {
+      // Only the owner reads the job journal back, and before the first request can come in.
+      core.restore?.();
+      ok(true);
+    });
   });
   if (listening) {
     mkdirSync(HOME_DIR, { recursive: true });
@@ -143,7 +149,10 @@ export async function startServer(core: Core): Promise<ServerRole> {
     if (other?.name === "flow-mcp") return "client";
     // A valid answer from something that is NOT us means the port belongs to an unrelated program, and driving Flow
     // locally is safe.
-    if (other) return "none";
+    if (other) {
+      core.restore?.();
+      return "none";
+    }
     await new Promise((r) => setTimeout(r, 1500));
   }
   // Never confirmed, but something holds the port and it is most likely a busy sibling. Defer to it: a client whose

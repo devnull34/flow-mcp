@@ -2,9 +2,11 @@ import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, 
 import { homedir, tmpdir } from "node:os";
 import { basename, extname, join } from "node:path";
 import type { Locator, Page } from "playwright-core";
-import { HOME_DIR, chromeUserAgent, getFlowPage, inEnglish } from "./chrome.js";
+import { HOME_DIR, chromeUserAgent, getFlowPage, inEnglish, peekFlowUrl } from "./chrome.js";
 import { fetchRemoteDownload, isRemoteChrome, remoteDownloadsNow, watchRemoteDownloads } from "./remote-download.js";
-import { markNotCharged, markSubmitted, parseCredits, type Job } from "./queue.js";
+import { AccountFlaggedError, classifyNotice, readNotices, watchNotices, type Notice } from "./notice-watch.js";
+import { markNotCharged, markSubmitted, parseCredits, persist, rememberMedia, type Job } from "./queue.js";
+import { armSubmitWatch, type SubmitReply } from "./submit-watch.js";
 import { extractZip } from "./platform.js";
 
 export interface FlowState {
@@ -15,6 +17,8 @@ export interface FlowState {
   credits_remaining?: number;
   composer?: string;
   hint?: string;
+  // Read from Chrome's tab list only, without touching the tab.
+  passive?: boolean;
 }
 
 const IMAGE_TIMEOUT_MS = 3 * 60_000;
@@ -25,23 +29,32 @@ export { CreditBudget, parseCredits } from "./queue.js";
 
 const pause = (page: Page, ms: number) => page.waitForTimeout(ms);
 
-// `detailed` opens the account panel to read the balance, so it must not run while a generation is driving the page.
-export async function getFlowState(detailed = false): Promise<FlowState> {
-  const page = await getFlowPage();
-  const url = page.url();
+// What can be said without touching the tab, for status calls while something else is using it.
+export async function peekFlowState(): Promise<FlowState> {
+  const url = await peekFlowUrl();
+  if (url) return { ...stateOf(url), passive: true };
+  return { url: "", signedIn: false, inProject: false, passive: true, hint: "The Flow Chrome window is not open. It opens with flow_status (detailed) or the next job." };
+}
+
+function stateOf(url: string): FlowState {
   // Signed-out visitors are bounced to the marketing page or Google's sign-in.
   const signedIn = !/\/about|accounts\.google\.com/.test(url);
   const inProject = /\/project\//.test(url);
   const state: FlowState = { url, signedIn, inProject };
   if (!signedIn) state.hint = "Not signed in. Run `npm run login` and sign in to Google in the Flow Chrome window.";
-  else {
-    if (!inProject) state.hint = "Signed in, but no project is open. Open or create a project in the Flow Chrome window.";
-    if (detailed) {
-      state.plan = await page.getByRole("button", { name: "Account details" }).innerText({ timeout: 2000 }).then((t) => t.trim().split("\n")[0], () => undefined);
-      state.credits_remaining = await readCredits(page).catch(() => undefined);
-      if (inProject) {
-        state.composer = await settingsTrigger(page).innerText({ timeout: 2000 }).then((t) => t.replace(/\s+/g, " ").trim(), () => undefined);
-      }
+  else if (!inProject) state.hint = "Signed in, but no project is open. Open or create a project in the Flow Chrome window.";
+  return state;
+}
+
+// `detailed` opens the account panel to read the balance, so it must not run while a generation is driving the page.
+export async function getFlowState(detailed = false): Promise<FlowState> {
+  const page = await getFlowPage();
+  const state = stateOf(page.url());
+  if (state.signedIn && detailed) {
+    state.plan = await page.getByRole("button", { name: "Account details" }).innerText({ timeout: 2000 }).then((t) => t.trim().split("\n")[0], () => undefined);
+    state.credits_remaining = await readCredits(page).catch(() => undefined);
+    if (state.inProject) {
+      state.composer = await settingsTrigger(page).innerText({ timeout: 2000 }).then((t) => t.replace(/\s+/g, " ").trim(), () => undefined);
     }
   }
   return state;
@@ -504,6 +517,7 @@ async function waitForNewMedia(page: Page, before: string[], count: number, time
   const oldErrors = await newErrorTiles(page, before);
   while (Date.now() < deadline) {
     await pause(page, 2000);
+    checkSubmission(job, false);
     const fresh = await freshMedia(page, before, kind);
     // New tiles are listed first, so anything beyond the requested count is not ours.
     if (fresh.length >= count) {
@@ -511,7 +525,10 @@ async function waitForNewMedia(page: Page, before: string[], count: number, time
       // A video has no media id and is tracked by its title, which Flow may still change right after finishing: take
       // it only once the same titles show twice running, or the download looks for a name that no longer exists.
       const settled = !picked.some((id) => id.startsWith("title:")) || picked.join("|") === seen;
-      if (settled) return picked;
+      if (settled) {
+        if (job) rememberMedia(job, picked.filter((id) => !id.startsWith("title:")));
+        return picked;
+      }
       seen = picked.join("|");
       if (job) job.progress = "Flow is finishing the video";
       continue;
@@ -521,9 +538,13 @@ async function waitForNewMedia(page: Page, before: string[], count: number, time
     );
     if (job) job.progress = progress.join(", ") || undefined;
     const errors = progress.length ? 0 : await newErrorTiles(page, before, oldErrors);
-    if (!errors) continue;
+    if (!errors) {
+      checkSubmission(job, !progress.length && !fresh.length);
+      continue;
+    }
     failures += errors;
     const reason = await errorReason(page);
+    if (classifyNotice(reason) === "account_flagged") throw new AccountFlaggedError(reason);
     // Only Flow's own words on every failed tile, with nothing finished beside them, count as "not charged".
     const free = !fresh.length && errors >= count && (await saysNotCharged(page, errors));
     const cost = free ? "Nothing was charged." : "Flow did not say whether it was charged: check the credit balance and flow_assets before running it again.";
@@ -545,6 +566,185 @@ async function waitForNewMedia(page: Page, before: string[], count: number, time
     throw new Error(`Flow failed this generation ${failures} time(s) ("${reason || "Sorry, this image/video failed to generate"}"). ${cost}${free ? " Try again later or reword the prompt." : ""}`);
   }
   throw new Error(`Timed out after ${Math.round(timeoutMs / 1000)}s waiting for Flow to finish.`);
+}
+
+// ---------- pressing Start ----------
+
+// What the composer should show, and what it does show, in the same terms.
+export interface ComposerValues {
+  model?: string;
+  aspect_ratio?: string;
+  resolution?: string;
+  duration?: number;
+  count?: number;
+  // Flow's quote: it may not have gone up since it was checked against the caps.
+  credits?: number;
+  references?: number;
+  prompt?: string;
+}
+
+const bare = (t: string) => t.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+
+// Only what was asked for is compared. Something asked for that cannot be read back counts as a problem: a guess here
+// is a paid clip with the wrong settings.
+export function compareComposer(wanted: ComposerValues, shown: ComposerValues): { matched: string[]; problems: string[] } {
+  const matched: string[] = [];
+  const problems: string[] = [];
+  const fits: { [K in keyof ComposerValues]-?: (want: NonNullable<ComposerValues[K]>, got: NonNullable<ComposerValues[K]>) => boolean } = {
+    model: (w, g) => bare(g).includes(bare(w)),
+    aspect_ratio: (w, g) => w === g,
+    resolution: (w, g) => w === g,
+    duration: (w, g) => w === g,
+    count: (w, g) => w === g,
+    credits: (w, g) => g <= w,
+    references: (w, g) => g >= w,
+    // Letters and digits only, since the editor may change spaces and quotes. With references attached their names may
+    // sit in the same box, so the prompt then only has to be in there.
+    prompt: (w, g) => (wanted.references === undefined ? bare(g) === bare(w) : bare(g).includes(bare(w))),
+  };
+  const say = (v: unknown) => (typeof v === "string" && v.length > 80 ? `"${v.slice(0, 80)}..."` : JSON.stringify(v));
+  for (const key of Object.keys(fits) as (keyof ComposerValues)[]) {
+    const [want, got] = [wanted[key], shown[key]];
+    if (want === undefined) continue;
+    if (got === undefined) problems.push(`${key}: asked for ${say(want)}, but Flow's setting could not be read`);
+    else if ((fits[key] as (w: unknown, g: unknown) => boolean)(want, got)) matched.push(key);
+    else problems.push(`${key}: asked for ${say(want)}, Flow shows ${say(got)}`);
+  }
+  return { matched, problems };
+}
+
+export async function verifyComposer(job: Job, wanted: ComposerValues, read: () => Promise<ComposerValues>): Promise<void> {
+  const { matched, problems } = compareComposer(wanted, await read());
+  if (!problems.length) return;
+  job.next_action = "fix_input";
+  throw new Error(`Flow's composer does not show what was asked for, so nothing was generated. ${problems.join("; ")}.${matched.length ? ` These were right: ${matched.join(", ")}.` : ""}`);
+}
+
+// The chips of attached references. "Add ingredients to the prompt box" is a button too, and not one of them. Compared
+// with the count from before attaching, so anything else on the page with that name does not matter.
+const ingredientChips = (page: Page) => page.getByRole("button", { name: /^(?!\s*add\b).*ingredient/i }).count();
+
+async function checkedRadio(page: Page, names: string[], prefix = false): Promise<string | undefined> {
+  for (const name of names) {
+    const radio = page.getByRole("radio", prefix ? { name: new RegExp(`^${name}`) } : { name, exact: true }).first();
+    if ((await radio.isVisible().catch(() => false)) && (await radio.isChecked().catch(() => false))) return name;
+  }
+  return undefined;
+}
+
+// Opens the settings popover again and reads the same controls applySettings used, then closes it.
+async function readSettings(page: Page): Promise<ComposerValues> {
+  await openSettings(page);
+  const text = (l: Locator) => l.innerText({ timeout: 2000 }).catch(() => "");
+  const family = page.getByRole("button", { name: "Select model family" });
+  // With some image shapes the model menu is gone and only the trigger names the model.
+  const model = `${(await family.isVisible().catch(() => false)) ? await text(family) : ""} ${await text(settingsTrigger(page))}`.replace(/\s+/g, " ").trim();
+  const shape = page.getByRole("button", { name: /^Aspect ratio:/ }).first();
+  const aspect_ratio = (await shape.isVisible().catch(() => false))
+    ? ((await shape.getAttribute("aria-label").catch(() => null)) ?? "").replace(/^Aspect ratio:\s*/, "").trim() || undefined
+    : await checkedRadio(page, ["16:9", "9:16"]);
+  const resolution = await checkedRadio(page, ["360p", "720p"], true);
+  const seconds = (await page.getByRole("slider", { name: "Length" }).isVisible().catch(() => false))
+    ? /Length\s*(\d+)\s*Sec/i.exec(await text(page.locator(".cdk-overlay-pane:has(.credit-cost-label)").last()))?.[1]
+    : (await checkedRadio(page, ["4s", "6s", "8s", "10s"]))?.replace("s", "");
+  const count = (await checkedRadio(page, ["x1", "x2", "x3", "x4"]))?.slice(1);
+  const credits = parseCredits(await text(page.getByRole("link", { name: QUOTE_LINK }).first())) ?? undefined;
+  await closeSettings(page);
+  return { model: model || undefined, aspect_ratio, resolution, duration: seconds ? Number(seconds) : undefined, count: count ? Number(count) : undefined, credits };
+}
+
+// What sits on top of the middle of the button, or undefined when the click would land on it.
+async function coveredBy(button: Locator): Promise<string | undefined> {
+  return button.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    const root = el.getRootNode() as Document | ShadowRoot;
+    const top = root.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    if (top && (top === el || el.contains(top))) return undefined;
+    return top ? `<${top.tagName.toLowerCase()}${top.classList.length ? ` class="${[...top.classList].join(" ").slice(0, 80)}"` : ""}>` : "nothing (it is off screen)";
+  });
+}
+
+interface Submission {
+  job: Job;
+  at: number;
+  // Nothing of this job was submitted before this click (an agent batch presses Start once per round).
+  first: boolean;
+  notices: { seen: Notice[]; stop: () => void };
+  replies: { result: () => SubmitReply; stop: () => void };
+}
+// One at a time: whoever drives the tab holds its lock.
+let live: Submission | undefined;
+
+// Takes the watchers off the page again. Called whenever the tab is let go.
+export function endSubmission(): void {
+  live?.notices.stop();
+  live?.replies.stop();
+  live = undefined;
+}
+
+// Called from every wait loop. A warning about the account ends the job at once. A refusal in Flow's reply ends it only
+// after a while with `idle` (nothing rendering), so a misread reply can never write off a clip that is being made.
+const REFUSAL_GRACE_MS = 15_000;
+function checkSubmission(job: Job | undefined, idle: boolean): void {
+  if (!live || live.job !== job) return;
+  const { seen } = live.notices;
+  if (seen.length && !job.notice) job.notice = seen[0];
+  const flagged = seen.find((n) => n.code === "account_flagged");
+  if (flagged) throw new AccountFlaggedError(flagged.text);
+  const reply = live.replies.result();
+  if (reply.outcome !== "refused") return;
+  const reason = reply.reason ?? "no reason given";
+  if (classifyNotice(reason) === "account_flagged") throw new AccountFlaggedError(reason);
+  if (!idle || Date.now() - live.at < REFUSAL_GRACE_MS) return;
+  if (live.first) markNotCharged(job, POLICY.test(reason) ? "fix_input" : "retry");
+  throw new Error(`Flow refused the request: "${reason}". Nothing was generated.`);
+}
+
+// The one way to press a Start generation button that can cost credits: check the composer, check nothing covers the
+// button, start listening, write the job down as submitted, click once.
+async function pressStart(
+  page: Page,
+  job: Job,
+  // keepIds: the ids in Flow's reply are this job's results. Not so for an extension (the clip keeps its own id) or an
+  // agent batch (which scene each belongs to is only known from its stored prompt).
+  o: { wanted: ComposerValues; read: () => Promise<ComposerValues>; quote?: number; keepIds?: boolean },
+): Promise<void> {
+  endSubmission();
+  const start = page.getByRole("button", { name: "Start generation" });
+  await verifyComposer(job, o.wanted, o.read);
+  if (!(await start.isEnabled())) throw new Error("Flow's Start generation button is disabled; the prompt or inputs were not accepted.");
+  let cover = await coveredBy(start);
+  // A closing menu fades for a moment.
+  for (let i = 0; i < 4 && cover; i++) {
+    await pause(page, 500);
+    cover = await coveredBy(start);
+  }
+  if (cover) throw new Error(`Flow's Start generation button is covered by ${cover}, so it was not pressed. Nothing was generated.`);
+
+  const showing = await readNotices(page).catch(() => [] as string[]);
+  const flagged = showing.find((t) => classifyNotice(t) === "account_flagged");
+  if (flagged) throw new AccountFlaggedError(flagged);
+  job.flow_project = page.url().match(/\/project\/([0-9a-f-]{36})/)?.[1];
+  const known = await mediaIds(page);
+  live = {
+    job,
+    at: Date.now(),
+    first: !job.submitted,
+    notices: watchNotices(page, o.wanted.prompt, showing),
+    replies: armSubmitWatch(page, known, (reply) => {
+      if (o.keepIds) rememberMedia(job, reply.media_ids);
+    }),
+  };
+  try {
+    markSubmitted(job, o.quote);
+  } catch (err) {
+    endSubmission();
+    throw err;
+  }
+  await start.click({ timeout: 10_000 });
+  live.at = Date.now();
+  job.phase = "submitted";
+  persist(job);
 }
 
 async function openSettings(page: Page): Promise<void> {
@@ -1665,6 +1865,7 @@ export async function runGeneration(job: Job): Promise<string[]> {
   }
   s.budget?.check(quote);
 
+  const chipsBefore = await ingredientChips(page);
   if (s.first_frame) {
     await attachAsset(page, page.getByRole("button", { name: "Start", exact: true }), await upload(s.first_frame, "start"));
   }
@@ -1675,19 +1876,29 @@ export async function runGeneration(job: Job): Promise<string[]> {
     const name = await upload(ref, `ref${i + 1}`);
     await attachAsset(page, page.getByRole("button", { name: "Add ingredients to the prompt box" }), name);
   }
-  const wanted = (s.reference_images ?? []).length;
-  if (wanted) {
-    const attached = await page.getByRole("button", { name: "Ingredient" }).count();
-    if (attached < wanted) throw new Error(`Only ${attached} of ${wanted} reference image(s) attached in Flow; nothing was generated.`);
-  }
 
   await typePrompt(page, s.prompt);
-  const start = page.getByRole("button", { name: "Start generation" });
-  if (!(await start.isEnabled())) throw new Error("Flow's Start generation button is disabled; the prompt or inputs were not accepted.");
   await scrollToTop(page);
   const before = await mediaIds(page);
-  markSubmitted(job, quote);
-  await start.click();
+  await pressStart(page, job, {
+    quote,
+    keepIds: true,
+    wanted: {
+      model: s.type === "image" && LEGACY_IMAGE_MODEL.test(s.model ?? "") ? undefined : s.model,
+      aspect_ratio: s.aspect_ratio,
+      resolution: s.type === "video" ? s.resolution : undefined,
+      duration: s.type === "video" ? s.duration : undefined,
+      count: s.variants ?? 1,
+      credits: quote,
+      references: s.reference_images?.length || undefined,
+      prompt: s.prompt,
+    },
+    read: async () => ({
+      ...(await readSettings(page)),
+      references: (await ingredientChips(page)) - chipsBefore,
+      prompt: await composerBox(page).innerText(),
+    }),
+  });
 
   const variants = s.variants ?? 1;
   const fresh = await waitForNewMedia(page, before, variants, s.type === "image" ? IMAGE_TIMEOUT_MS : VIDEO_TIMEOUT_MS, job, s.type === "image" ? "image" : "video");
@@ -1903,13 +2114,131 @@ export async function listAssets(): Promise<FlowAsset[]> {
   return assets;
 }
 
-// Downloads media that already exists in the project, matched by (the start of) its title.
-export async function downloadAsset(name: string, targetStem: string, quality: DownloadQuality): Promise<string[]> {
+// The one item meant by `wanted`: its media id, else its exact title, else a title only it starts with. Several titles
+// with that start are an error, because what follows costs credits and the first hit may be the wrong clip.
+export function pickAsset(assets: FlowAsset[], wanted: string, kind: FlowAsset["kind"] = "video"): FlowAsset {
+  const of = assets.filter((a) => a.kind === kind);
+  const name = wanted.trim().toLowerCase();
+  const exact = of.find((a) => a.id?.toLowerCase() === name) ?? of.find((a) => a.name === wanted) ?? of.find((a) => a.name.trim().toLowerCase() === name);
+  if (exact) return exact;
+  const starts = of.filter((a) => a.name.toLowerCase().startsWith(name));
+  if (starts.length > 1) {
+    throw new Error(`"${wanted}" is ambiguous: ${starts.length} ${kind}s start with it (${starts.slice(0, 10).map((a) => `"${a.name}"`).join(", ")}${starts.length > 10 ? ", ..." : ""}). Pass the full title. Nothing was generated.`);
+  }
+  if (!starts.length) throw new Error(`No ${kind} whose title starts with "${wanted}". Use flow_assets to list titles.`);
+  return starts[0];
+}
+
+// Finds the clip a paid edit, extension or continuation starts from, over the whole grid, and leaves its tile on screen.
+async function findSourceVideo(page: Page, job: Job, wanted: string): Promise<{ found: FlowAsset; tile: Locator }> {
+  try {
+    const found = pickAsset(await scanGrid(page), wanted);
+    // scanGrid lists a title once however many tiles carry it.
+    const copies = await countTitled(page, found.name);
+    if (copies > 1) throw new Error(`"${found.name}" is ambiguous: ${copies} items have that exact title. Rename one in Flow first. Nothing was generated.`);
+    await scanGrid(page, (seen) => seen.some((a) => a.name === found.name));
+    return { found, tile: tileOf(page, found) };
+  } catch (err) {
+    if (/ambiguous|No video/.test(String(err))) job.next_action = "fix_input";
+    throw err;
+  }
+}
+
+export interface FoundMedia {
+  id: string;
+  name: string;
+}
+export interface MediaSearch {
+  matches: FoundMedia[];
+  // Newest first, for a person to choose from.
+  candidates: FlowAsset[];
+  project?: string;
+  note?: string;
+}
+
+// Scrolls the grid until the tile with this media id is mounted.
+async function mountTile(page: Page, id: string): Promise<Locator | undefined> {
+  await scrollToTop(page);
+  for (let step = 0; step < 200; step++) {
+    const tile = mediaTile(page, id);
+    if (await tile.count()) return tile;
+    const moved = await page.evaluate(() => {
+      const el = document.querySelector(".page-container");
+      if (!el) return false;
+      const before = el.scrollTop;
+      el.scrollTop = before + el.clientHeight * 0.8;
+      return el.scrollTop > before;
+    });
+    if (!moved) return undefined;
+    await pause(page, 500);
+  }
+  return undefined;
+}
+
+// Looks for finished media by Flow's own ids. Free: it only reads the grid. A video at rest shows no id, only once the
+// pointer is over it, so the newest few videos are pointed at when the plain search finds nothing.
+export async function findMedia(ids: string[], kind: MediaKind): Promise<MediaSearch> {
   const state = await getFlowState();
   if (!state.signedIn || !state.inProject) throw new Error(state.hint);
   const page = await getFlowPage();
   await ensureProjectGrid(page);
-  const matches = (a: FlowAsset) => a.name.toLowerCase().startsWith(name.toLowerCase());
+  const candidates = (await scanGrid(page)).filter((a) => a.kind === kind && !a.name.startsWith("fm-")).slice(0, 12);
+  const matches: FoundMedia[] = [];
+  const add = async (id: string, tile: Locator) => {
+    const name = (await tile.getAttribute("aria-label").catch(() => null)) ?? "";
+    if (await tile.locator(kind === "video" ? "flow-video-tile" : "flow-image-tile").count()) matches.push({ id, name });
+  };
+  for (const id of ids) {
+    const tile = await mountTile(page, id);
+    if (tile) await add(id, tile);
+  }
+  const missing = new Set(ids.filter((id) => !matches.some((m) => m.id === id)));
+  if (kind === "video" && missing.size) {
+    await scrollToTop(page);
+    const tiles = page.locator("flow-grid-tile-container:has(flow-video-tile)");
+    for (let i = 0, n = Math.min(8, await tiles.count()); i < n && missing.size; i++) {
+      await hoverTile(page, tiles.nth(i));
+      const id = await tiles.nth(i).evaluate((el, js) => (eval(js) as (t: Element) => string | undefined)(el), TILE_ID_JS).catch(() => undefined);
+      if (id && missing.delete(id)) await add(id, tiles.nth(i));
+    }
+  }
+  // A video is fetched by its title, so that has to be its alone.
+  let note: string | undefined;
+  if (kind === "video") {
+    for (const m of [...matches]) {
+      const copies = await countTitled(page, m.name);
+      if (copies < 2) continue;
+      matches.splice(matches.indexOf(m), 1);
+      note = `The clip is in Flow as "${m.name}", but ${copies} items have that title. Rename one in Flow, then call this again.`;
+    }
+  }
+  await scrollToTop(page);
+  return { matches, candidates, project: page.url().match(/\/project\/([0-9a-f-]{36})/)?.[1], note };
+}
+
+// Downloads what findMedia matched. Never generates anything.
+export async function saveMedia(found: FoundMedia[], kind: MediaKind, targetStem: string, quality: DownloadQuality = "original"): Promise<string[]> {
+  const page = await getFlowPage();
+  const files: string[] = [];
+  for (const [i, m] of found.entries()) {
+    const stem = found.length > 1 ? `${targetStem}-v${i + 1}` : targetStem;
+    if (kind === "video") files.push(...(await downloadAsset(m.name, stem, quality, true)));
+    else {
+      const tile = await mountTile(page, m.id);
+      if (!tile) throw new Error(`"${m.name}" is no longer in the Flow project.`);
+      files.push(...(await downloadTile(page, tile, stem, quality)));
+    }
+  }
+  return files;
+}
+
+// Downloads media that already exists in the project, matched by (the start of) its title, or `exact`ly.
+export async function downloadAsset(name: string, targetStem: string, quality: DownloadQuality, exact = false): Promise<string[]> {
+  const state = await getFlowState();
+  if (!state.signedIn || !state.inProject) throw new Error(state.hint);
+  const page = await getFlowPage();
+  await ensureProjectGrid(page);
+  const matches = (a: FlowAsset) => (exact ? a.name === name : a.name.toLowerCase().startsWith(name.toLowerCase()));
   const found = (await scanGrid(page, (assets) => assets.some(matches))).find(matches);
   if (!found) throw new Error(`No asset whose title starts with "${name}". Use flow_assets to list titles.`);
   if (found.kind === "scene") return downloadScene(page, found, targetStem);
@@ -2152,11 +2481,7 @@ export async function runEdit(job: Job): Promise<string[]> {
   // New tiles always appear at the top, so the "before" snapshot is taken there, ahead of the search: scrolling
   // back to the top after the scan would unmount the tile we are about to click (the grid is virtualised).
   const before = await mediaIds(page);
-  const matches = (a: FlowAsset) => a.kind === "video" && a.name.toLowerCase().startsWith(title.toLowerCase());
-  const found = (await scanGrid(page, (assets) => assets.some(matches))).find(matches);
-  if (!found) throw new Error(`No video whose title starts with "${title}". Use flow_assets to list titles.`);
-
-  const tile = tileOf(page, found);
+  const { tile } = await findSourceVideo(page, job, title);
   await tile.scrollIntoViewIfNeeded();
   await tile.click();
   await page.waitForURL(/\/edit\//, { timeout: 20_000 });
@@ -2165,14 +2490,11 @@ export async function runEdit(job: Job): Promise<string[]> {
   const box = page.locator(".ProseMirror").last();
   await box.click();
   await page.keyboard.press("ControlOrMeta+a");
-  await page.keyboard.press("Delete");
+  await page.keyboard.press("Backspace"); // Delete leaves the text standing in some of Flow's boxes (see clearPrompt)
   const prompt = s.prompt.replace(/\s*\n+\s*/g, " ").trim();
   await page.keyboard.type(prompt, { delay: 8 });
   await pause(page, 600);
-  const start = page.getByRole("button", { name: "Start generation" });
-  if (!(await start.isEnabled())) throw new Error("Flow did not accept the edit prompt (Start generation stayed disabled).");
-  markSubmitted(job);
-  await start.click();
+  await pressStart(page, job, { keepIds: true, wanted: { prompt }, read: async () => ({ prompt: await box.innerText() }) });
 
   // Progress shows as "NN% <prompt>" inside the edit view and disappears when the edit is ready.
   const deadline = Date.now() + EDIT_TIMEOUT_MS;
@@ -2185,6 +2507,8 @@ export async function runEdit(job: Job): Promise<string[]> {
     if (pct) seenProgress = true;
     else if (seenProgress) break;
     const failure = text.split("\n").find((l) => FAILURE_TEXT.test(l) && !l.includes(prompt));
+    checkSubmission(job, !pct);
+    if (!pct && classifyNotice(failure) === "account_flagged") throw new AccountFlaggedError(failure!);
     if (!pct && failure && Date.now() > deadline - EDIT_TIMEOUT_MS + 15_000) throw new Error(`Flow reported a failed edit: ${failure.slice(0, 300)}`);
     if (Date.now() > deadline) throw new Error("Timed out waiting for Flow to finish the edit.");
   }
@@ -2203,6 +2527,13 @@ export async function runEdit(job: Job): Promise<string[]> {
   return saved;
 }
 
+// Why a clip that should end up `expected` seconds long must not be extended (again), or undefined when it may be. An
+// extension adds at least 3 s, so a clip within a second of the target already has it.
+export function extendedAlready(now: number | undefined, expected: number): string | undefined {
+  if (now === undefined || Number.isNaN(now)) return `could not be checked against expected_seconds=${expected}: Flow showed no duration.`;
+  return now >= expected - 1 ? `is already ${now} s long (expected_seconds=${expected}), so it was not extended again. flow_download fetches it for free.` : undefined;
+}
+
 // Flow's Extend (mapped and run live 2026-11-24): in the clip's scene editor, the `Add clip` button after the timeline
 // clip opens a menu with "Extend"; the prompt box becomes "What happens next?", and the `Settings trigger` opens an
 // "Extend Length" slider (3-10, value = seconds) with a quote. Flow adds the new seconds to the SAME clip and the same
@@ -2219,10 +2550,7 @@ export async function runExtend(job: Job): Promise<string[]> {
   await ensureProjectGrid(page);
   await closeAgentPanel(page);
   await setAgentMode(page, false);
-  const matches = (a: FlowAsset) => a.kind === "video" && a.name.toLowerCase().startsWith(title.toLowerCase());
-  const found = (await scanGrid(page, (assets) => assets.some(matches))).find(matches);
-  if (!found) throw new Error(`No video whose title starts with "${title}". Use flow_assets to list titles.`);
-  const tile = tileOf(page, found);
+  const { found, tile } = await findSourceVideo(page, job, title);
   await tile.scrollIntoViewIfNeeded();
   await tile.click();
   await page.waitForURL(/\/edit\//, { timeout: 20_000 });
@@ -2236,6 +2564,15 @@ export async function runExtend(job: Job): Promise<string[]> {
     await page.getByRole("button", { name: "Back button to go to previous page" }).click().catch(() => {});
     await pause(page, 2000);
   };
+
+  if (s.expected_seconds !== undefined) {
+    const problem = extendedAlready(before && before[0] * 60 + before[1], s.expected_seconds);
+    if (problem) {
+      await leave();
+      job.next_action = "fix_input";
+      throw new Error(`"${found.name}" ${problem} Nothing was generated.`);
+    }
+  }
 
   await page.getByRole("button", { name: "Add clip" }).last().click();
   await page.getByRole("menuitem", { name: /Extend/ }).click({ timeout: 8000 });
@@ -2287,13 +2624,26 @@ export async function runExtend(job: Job): Promise<string[]> {
   await box.click();
   await page.keyboard.type(s.prompt.replace(/\s*\n+\s*/g, " ").trim(), { delay: 8 });
   await pause(page, 600);
-  const start = page.getByRole("button", { name: "Start generation" });
-  if (!(await start.isEnabled())) {
-    await leave();
-    throw new Error("Flow did not accept the extension prompt (Start generation stayed disabled). Nothing was generated.");
+  try {
+    await pressStart(page, job, {
+      quote: cost,
+      wanted: { duration: seconds, prompt: s.prompt },
+      read: async () => {
+        // The trigger reads "4s"; if it ever stops doing so, look at the slider itself.
+        let shown = Number(/(\d+)\s*s\b/.exec(await trigger.innerText().catch(() => ""))?.[1] ?? NaN);
+        if (Number.isNaN(shown)) {
+          await trigger.click();
+          await slider.waitFor({ state: "visible", timeout: 8000 });
+          shown = Number(await slider.inputValue());
+          await closePopover();
+        }
+        return { duration: shown, prompt: await box.innerText() };
+      },
+    });
+  } catch (err) {
+    if (!job.submitted) await leave();
+    throw err;
   }
-  markSubmitted(job, cost);
-  await start.click();
 
   // While it renders the timeline clip carries the class `is-extend-generating` and the view shows "NN%".
   const generating = page.locator(".timeline-contents .is-extend-generating");
@@ -2305,10 +2655,12 @@ export async function runExtend(job: Job): Promise<string[]> {
     const text = await page.locator("main").first().innerText();
     const pct = text.match(/(\d+)%/)?.[0];
     job.progress = pct;
+    checkSubmission(job, !busy && !pct);
     if (busy || pct) seen = true;
     else if (seen) break;
     else if (Date.now() > deadline - EDIT_TIMEOUT_MS + 20_000) {
       const failure = text.split("\n").find((l) => FAILURE_TEXT.test(l));
+      if (classifyNotice(failure) === "account_flagged") throw new AccountFlaggedError(failure!);
       throw new Error(`Flow did not start the extension${failure ? `: ${failure.slice(0, 300)}` : "."} Check the clip in Flow before trying again.`);
     }
     if (Date.now() > deadline) throw new Error("Timed out waiting for Flow to finish the extension. Check the clip in Flow before trying again: it may still finish and be charged.");
@@ -2326,7 +2678,7 @@ export async function runExtend(job: Job): Promise<string[]> {
   await pause(page, 2500);
   job.phase = "downloading";
   mkdirSync(s.output_dir, { recursive: true });
-  return downloadAsset(found.name, join(s.output_dir, s.file_stem), s.download_quality ?? "original");
+  return downloadAsset(found.name, join(s.output_dir, s.file_stem), s.download_quality ?? "original", true);
 }
 
 // The agent session panel hides the composer, so a toggle attempted underneath it does nothing at all. Leaving agent
@@ -2521,14 +2873,13 @@ async function agentRound(
   // is cleared between rounds). The script then names them, and each scene says which ones it uses.
   const refs = s.agent_refs ?? [];
   const assets = s.agent_ref_assets ?? [];
+  const chipsBefore = await ingredientChips(page);
   if (refs.length) {
     for (const [k, name] of assets.entries()) {
       step(job, `attaching reference ${k + 1} of ${assets.length}`);
       await attachAsset(page, page.getByRole("button", { name: "Add ingredients to the prompt box" }), name);
       await pause(page, 700);
     }
-    const attached = await page.getByRole("button", { name: "Ingredient" }).count();
-    if (attached < assets.length) throw new Error(`Only ${attached} of ${assets.length} reference image(s) attached in the agent composer.`);
   }
   const usesOf = (i: number) => s.agent_scene_refs?.[i];
   const script = indexes
@@ -2561,11 +2912,11 @@ async function agentRound(
   await composerBox(page).click();
   await page.keyboard.insertText(ask);
   await pause(page, 800);
-  const start = page.getByRole("button", { name: "Start generation" });
-  if (!(await start.isEnabled())) throw new Error("Flow's agent did not accept the script (Start generation stayed disabled).");
   const textBefore = new Set((await page.locator("body").innerText().catch(() => "")).split("\n").map((l) => l.trim()));
-  markSubmitted(job);
-  await start.click();
+  await pressStart(page, job, {
+    wanted: { prompt: ask, references: assets.length || undefined },
+    read: async () => ({ prompt: await composerBox(page).innerText(), references: (await ingredientChips(page)) - chipsBefore }),
+  });
 
   // The agent shows a Stop button while it works and "NN%" on every tile it is rendering.
   const deadline = Date.now() + (3 * 60_000 + indexes.length * 30_000);
@@ -2577,6 +2928,7 @@ async function agentRound(
     const main = await page.locator("main").first().innerText();
     const pending = main.match(/\d+%/g) ?? [];
     const working = pending.length > 0 || (await stop.isVisible().catch(() => false));
+    checkSubmission(job, !working);
     step(job, working ? (pending.length ? `${pending.length} rendering` : "the agent is working") : "the agent has finished");
     if (working) idleSince = 0;
     else if (!idleSince) idleSince = Date.now();
@@ -2604,6 +2956,7 @@ async function agentRound(
       .join(" ")
       .slice(0, 600);
     await closeAgentSession(page);
+    if (classifyNotice(reply) === "account_flagged") throw new AccountFlaggedError(reply);
     return { produced: 0, timedOut, failedTiles, reply: reply || undefined };
   }
 
@@ -2702,15 +3055,11 @@ export async function runContinue(job: Job): Promise<string[]> {
   const balance = await readCredits(page).catch(() => undefined);
 
   await ensureProjectGrid(page);
-  const wanted = s.continue_from!.toLowerCase();
-  const matches = (a: FlowAsset) => a.kind === "video" && a.name.toLowerCase().startsWith(wanted);
-  const source = (await scanGrid(page, (assets) => assets.some(matches))).find(matches);
-  if (!source) throw new Error(`No video whose title starts with "${s.continue_from}". Use flow_assets to list titles.`);
+  const { found: source, tile } = await findSourceVideo(page, job, s.continue_from!);
 
   try {
     // 1. Open the clip and park the playhead on its final frame, then let Flow save that frame as an image.
     job.progress = "saving the last frame";
-    const tile = tileOf(page, source);
     await hoverTile(page, tile);
     await tile.click();
     await page.waitForURL(/\/edit\//, { timeout: 30_000 });
@@ -2738,7 +3087,9 @@ export async function runContinue(job: Job): Promise<string[]> {
 
     // 3. The second chip: an avatar ("Me") or any character. Only useful in likeness mode - Flow's first-frame tool
     //    (I2V) ignores extra references, and attaching one just makes the agent stop and ask which we meant.
-    for (const name of s.continue_mode === "likeness" ? (s.attach ?? []) : []) {
+    const attach = s.continue_mode === "likeness" ? (s.attach ?? []) : [];
+    const chipsBefore = await ingredientChips(page);
+    for (const name of attach) {
       await attachAsset(page, page.getByRole("button", { name: "Add ingredients to the prompt box" }), name);
       await pause(page, 1200);
     }
@@ -2767,13 +3118,17 @@ export async function runContinue(job: Job): Promise<string[]> {
     const textBefore = await bodyText();
     const stop = page.getByRole("button", { name: "Stop", exact: true });
     job.progress = "generating";
-    markSubmitted(job);
-    await page.getByRole("button", { name: "Start generation" }).click();
+    await pressStart(page, job, {
+      keepIds: true,
+      wanted: { prompt: sent, references: attach.length },
+      read: async () => ({ prompt: await composerBox(page).innerText(), references: (await ingredientChips(page)) - chipsBefore }),
+    });
 
     // The agent sometimes still stops to ask which tool to use. Nobody is watching an unattended run, so answer it.
     // Time it spends thinking (Stop showing) does not count towards the minute, up to four minutes in all.
     for (let i = 0, idle = 0; i < 48 && idle < 12; i++) {
       await pause(page, 5000);
+      checkSubmission(job, false);
       const busy = await stop.isVisible().catch(() => false);
       if (!busy) idle++;
       const asking = isContinuationQuestion(await bodyText(), textBefore, sent, busy);
@@ -2895,6 +3250,7 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
       }
     }
   } catch (err) {
+    if (err instanceof AccountFlaggedError) throw err;
     // A download that stopped is NOT a reason to make the images again or to fetch them another way: they exist in
     // Flow. Stop, and say where they are.
     if (err instanceof CollectionError) collectionProblem = err.message;
@@ -2974,7 +3330,8 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
       try {
         files.push(...(await runGeneration(single)));
         ok = true;
-      } catch {
+      } catch (err) {
+        if (err instanceof AccountFlaggedError) throw err;
         /* one more attempt, then give up on this scene */
       }
     }

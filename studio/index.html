@@ -99,7 +99,7 @@ input:focus,select:focus,textarea:focus{border-color:var(--tally)}
 .job:first-child{border-top:0;padding-top:0}
 .job .top{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .badge{font:700 14px var(--mono);text-transform:uppercase;letter-spacing:.06em;padding:4px 10px;border-radius:8px;background:var(--ink3)}
-.badge.running{background:var(--tally);color:var(--ink)} .badge.done{background:var(--go);color:var(--ink)} .badge.failed{background:var(--bad);color:#fff} .badge.cancelled{opacity:.5}
+.badge.running{background:var(--tally);color:var(--ink)} .badge.done{background:var(--go);color:var(--ink)} .badge.failed{background:var(--bad);color:#fff} .badge.interrupted{background:var(--bad);color:#fff} .badge.cancelled{opacity:.5}
 .job .name{font:800 21px var(--display);letter-spacing:.04em;text-transform:uppercase}
 .job p{color:var(--dim);font-size:16px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .job .err{color:var(--bad);-webkit-line-clamp:4}
@@ -442,7 +442,7 @@ const LIVE = location.protocol.startsWith("http") && TOKEN !== "__FLOW_" + "TOKE
 const api = async (method, body = {}) => {
   const res = await fetch(`/api/${method}`, { method: "POST", headers: { "content-type": "application/json", "x-flow-token": TOKEN }, body: JSON.stringify(body) });
   const data = await res.json();
-  if (!res.ok) throw new Error(data.error || res.statusText);
+  if (!res.ok) throw Object.assign(new Error(data.code === "BUSY" ? `The Flow tab is in use (${data.running_tool}). Try again in a moment.` : data.error || res.statusText), { code: data.code });
   return data;
 };
 const media = (path) => `/media?token=${TOKEN}&path=${encodeURIComponent(path)}`;
@@ -601,6 +601,13 @@ $("#castList").addEventListener("click", async (e) => {
     catch (err) { toast(err.message, true); }
   }
 });
+// Something else (a job, a chat) may be using the Flow tab: ask again until it is free, for things nobody is waiting on.
+async function whenFree(fn, tries = 40) {
+  for (;;) {
+    try { return await fn(); }
+    catch (err) { if (err.code !== "BUSY" || !--tries) throw err; await new Promise((r) => setTimeout(r, 5000)); }
+  }
+}
 async function loadCast() {
   const names = await api("characters");
   const outs = await api("outputs").catch(() => ({ projects: [] }));
@@ -1151,11 +1158,24 @@ $("#galTrashDir").onclick = async () => {
   const p = GAL.find((x) => x.name === $("#galProject").value); if (!p) return;
   if (await discardLocal(p.dir, `the "${p.name}" folder and its ${p.files.length} file(s)`)) loadGallery();
 };
+$("#pacing").addEventListener("click", async (e) => {
+  if (!e.target.closest("#resumeQueue") || !confirm("Flow warned about this account. Have you looked at the Flow window, and do you want to go on?")) return;
+  try { await api("retry", { resume: true }); poll(); } catch (err) { toast(err.message, true); }
+});
 $("#jobs").addEventListener("click", async (e) => {
-  const r = e.target.closest("[data-retry]"), c = e.target.closest("[data-cancel]");
+  const r = e.target.closest("[data-retry]"), c = e.target.closest("[data-cancel]"), find = e.target.closest("[data-find]");
+  if (find) {
+    toast("Looking in Flow…");
+    try {
+      const out = await api("reconcile", { job_id: find.dataset.find });
+      if (out.reconciled) toast("Found and downloaded."); else toast(`${out.reason} Newest in Flow: ${out.candidates.slice(0, 3).map((x) => x.name).join(", ") || "nothing"}. Use the Library tab.`, true);
+      poll();
+    } catch (err) { toast(err.message, true); }
+    return;
+  }
   const job = r && renderStatus.jobs?.find((j) => j.id === r.dataset.retry);
   const paid = job && (job.status === "done" ? job.charged === "yes" : job.submitted || (job.charged && job.charged !== "no"));
-  if (paid && !confirm("This job was already sent to Flow and may have been charged. Check the Library tab first: if the clip is there, download it for free. Run it again anyway and possibly pay twice?")) return;
+  if (paid && !confirm("This job was already sent to Flow and may have been charged. Press Find it or check the Library tab first: if the clip is there, download it for free. Run it again anyway and possibly pay twice?")) return;
   try { if (r) await api("retry", { job_ids: [r.dataset.retry], ...(paid ? { force: true } : {}) }); if (c) await api("cancel", { job_id: c.dataset.cancel }); if (r || c) poll(); }
   catch (err) { toast(err.message, true); }
 });
@@ -1168,7 +1188,7 @@ function renderStatus(st) {
   if (f.plan) renderStatus.plan = f.plan;
   $("#status").innerHTML = `<span class="pill"><i class="tally ${cls}"></i>${text}</span>${renderStatus.plan ? `<span class="pill">${esc(renderStatus.plan)}</span>` : ""}${renderStatus.credits !== undefined ? `<span class="pill">${renderStatus.credits.toLocaleString()} credits</span>` : ""}`;
   $("#hint").innerHTML = f.hint ? `<div class="hint">${esc(f.hint)}</div>` : "";
-  $("#pacing").innerHTML = st.pacing ? `<div class="pacing">⏱ ${esc(st.pacing)}</div>` : "";
+  $("#pacing").innerHTML = st.stopped ? `<div class="hint" style="border-color:var(--bad)">${esc(st.stopped)}<br><button class="btn small" id="resumeQueue">I have checked, go on</button></div>` : st.pacing ? `<div class="pacing">⏱ ${esc(st.pacing)}</div>` : "";
   renderStatus.jobs = st.jobs;
   const jobs = [...st.jobs].reverse();
   const sig = JSON.stringify(jobs.map((j) => [j.id, j.status, j.progress, j.files.length, j.credits, j.charged, j.attempts, j.failed_scenes?.length ?? 0]));
@@ -1177,7 +1197,7 @@ function renderStatus(st) {
     renderStatus.sig = sig;
     $("#jobs").innerHTML = jobs.map((j) => `<div class="job"><div class="top"><span class="name">${esc((j.project || "").split(/[\\/]/).pop())} · ${esc(j.scene)}</span>
       <span class="badge ${j.status}">${j.status}${j.progress ? " " + esc(j.progress) : ""}</span>${j.credits !== undefined ? `<span class="badge">${j.credits} cr${j.quoted_credits !== undefined && j.spent_credits === undefined ? " quoted" : j.status === "failed" && j.charged === "maybe" ? "?" : ""}</span>` : ""}${j.attempts > 1 ? `<span class="badge">try ${j.attempts}</span>` : ""}
-      ${j.status === "queued" ? `<button class="btn small ghost" data-cancel="${j.id}">Cancel</button>` : ""}${/failed|cancelled/.test(j.status) ? `<button class="btn small" data-retry="${j.id}">Retry</button>` : ""}${j.status === "done" && j.failed_scenes?.length ? `<button class="btn small" data-retry="${j.id}">Retry ${j.failed_scenes.length} failed image${j.failed_scenes.length > 1 ? "s" : ""}</button>` : ""}</div>
+      ${/queued|paused|interrupted/.test(j.status) ? `<button class="btn small ghost" data-cancel="${j.id}">${j.status === "interrupted" ? "Close" : "Cancel"}</button>` : ""}${/failed|interrupted/.test(j.status) && j.charged === "maybe" ? `<button class="btn small" data-find="${j.id}">Find it</button>` : ""}${/failed|cancelled|paused|interrupted/.test(j.status) ? `<button class="btn small" data-retry="${j.id}">${j.status === "paused" ? "Start" : "Retry"}</button>` : ""}${j.status === "done" && j.failed_scenes?.length ? `<button class="btn small" data-retry="${j.id}">Retry ${j.failed_scenes.length} failed image${j.failed_scenes.length > 1 ? "s" : ""}</button>` : ""}</div>
       ${j.status === "running" ? `<div class="meter"><i style="width:${parseInt(j.progress) || 4}%"></i></div>` : ""}
       <p>${esc(j.prompt)}</p>${j.note ? `<p style="color:var(--warn)">${esc(j.note)}</p>` : ""}${j.error ? `<p class="err">${esc(j.error)}</p>` : ""}
       ${j.files.map((p) => (/\.(mp4|webm|mov)$/i.test(p) ? `<video controls playsinline preload="metadata" src="${media(p)}"></video>` : /\.(m4a|mp3|wav)$/i.test(p) ? `<audio controls src="${media(p)}"></audio>` : `<img class="out" src="${media(p)}">`)).join("")}</div>`).join("") || `<p class="empty">Nothing queued yet.</p>`;
@@ -1221,8 +1241,10 @@ for (const [id, path] of [["f_project", "frames"], ["s_project", "shots"], ["n_p
   }
   try { [TECH, VOICES] = await Promise.all([api("techniques"), api("voices")]); } catch { VOICES = { kokoro: [], gemini: [] }; }
   applyPlace(VOICES.place);
-  loadCast().then((c) => { CAST = c; renderCast(); }).catch(() => {});
-  renderAll(); showTab(hashTab() ?? S.tab); poll(true); loadGallery();
+  renderAll(); showTab(hashTab() ?? S.tab); loadGallery();
+  // One after the other: both use the Flow tab.
+  await poll(true);
+  whenFree(loadCast).then((c) => { CAST = c; renderCast(); }).catch(() => {});
 })();
 </script>
 </body>

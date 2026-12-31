@@ -919,3 +919,18 @@ The preview tool could not read the project while it lived in ~/Desktop; check t
   `shapes` or the call is refused.
 - Chrome is visible by default since 2026-12-31; FLOW_MCP_HEADLESS=1 hides it. `npm run login` closes a windowless local
   Chrome through CDP and opens a visible one.
+- PHASE 2 (2026-12-31; unit-tested, and the Start checks tried on a stand-in page in a local Chrome; NOT yet run against live Flow):
+  1. One lock for the Flow tab (src/mutex.ts). Queue jobs wait (`tab.run`), direct tools refuse with BUSY + running_tool
+     (`onTab`). A new core method that touches the page goes through onTab, and never calls another one (not re-entrant).
+     flow_status reads only Chrome's tab list when the tab is taken or detailed is false (`flow.passive`).
+  2. pressStart() is the only way to press a paid Start: read the composer back (compareComposer; settings popover opened
+     again), hit-test, notices, submit-watch, markSubmitted (writes the job record, throws if it cannot), one click.
+     First/last frames are not read back: no known control shows them.
+  3. submit-watch only listens. Its URL rule and reply shapes are NOT confirmed on the live page; anything unclear is
+     "unknown" and the grid decides. A refusal ends a job only after 15 s with nothing rendering.
+  4. "Unusual activity" (AccountFlaggedError) stops the whole queue, across restarts (queue-stopped.json), until
+     flow_retry resume: true. Wait loops must call checkSubmission, and catch blocks must rethrow this error.
+  5. Jobs live in ~/.flow-mcp/jobs/<id>.json. Only the port's owner restores them (startServer calls core.restore). Queued ->
+     paused, running or submitted -> interrupted / maybe. Settled ones are kept 30 days for idempotency keys and hidden.
+  6. Paid edit/extend/continue scan the whole grid and refuse an ambiguous title (pickAsset). An edit result gets the
+     source's title, so a second edit of that clip needs a rename first.
