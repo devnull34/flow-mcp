@@ -1,6 +1,6 @@
 # Flow Studio: what it is and what it does
 
-*A plain-English guide. Written 20 September 2026.*
+*A plain-English guide. Written 20 September 2026, updated 31 December 2026.*
 
 ---
 
@@ -52,11 +52,11 @@ logins and tabs stay untouched.
   one has to run on your own computer, because it drives the Chrome window there.
 - **No assistant at all**: the control panel does everything on its own.
 
-Mac is the tested platform. Windows support is new and hasn't been tried on a real PC yet.
+Mac is the platform it was built and tested on. On Windows the automatic tests run on every change; it has had far less real use there.
 
 ---
 
-## The toolkit: 20 tools
+## The toolkit: 25 tools
 
 ### Getting set up
 
@@ -65,14 +65,17 @@ Mac is the tested platform. Windows support is new and hasn't been tried on a re
 | **Session Check** | Are you signed in, which plan, how many credits are left, what's running right now |
 | **Progress Watcher** | Waits and reports as each shot finishes |
 | **Cancel** | Drops something that hasn't started yet |
-| **Retry Failed** | Re-runs anything that failed, with the same settings and file names |
+| **Retry Failed** | Re-runs anything that failed, with the same settings and file names. It refuses anything you may already have paid for |
+| **Find It** | For a job that ended without a clear answer (a crash, a lost connection): looks for the result in Flow and downloads it. Free, and it never makes anything again |
+| **Check-up** | Says what is wrong when nothing works: is Chrome there, are you signed in, is a tab stuck, is FFmpeg installed, is the disk full. It only looks; it closes and changes nothing |
+| **New Project** | Starts an empty Flow project, with a name if you like |
 
 ### Making things
 
 | Name | What it does |
 |---|---|
-| **Shot Builder** | The main one. Makes a still or a video clip for each scene: opening frame, closing frame, up to three look references, continue-from-last-clip, a camera move, aspect ratio, length and quality. Before spending a single credit it reads the price Flow itself quotes and stops if it's over your limit |
-| **Bulk Storyboard** | Hands up to 50 stills to Flow's own assistant, which draws them all at once in about a minute. Free |
+| **Shot Builder** | The main one. Makes a still or a video clip for each scene: opening frame, closing frame, up to three look references, continue-from-last-clip, a camera move, aspect ratio, length and quality. Before spending a single credit it reads the price Flow itself quotes and stops if it's over your limit. It can also do a **dry run**: tell you the price and make nothing |
+| **Bulk Storyboard** | Hands up to 20 stills to Flow's own assistant, which draws them all at once in a few minutes. Free |
 | **Continue a Shot** | Picks up on the real last frame of a clip you already made, so the two play as one unbroken take and you cannot see the join. This is how you follow someone across a cut without them changing |
 | **Extend a Shot** | Makes a clip you already have longer, 3 to 10 seconds at a time, carrying straight on from where it ends. Do it again and again for one long continuous shot. It reads Flow's price first and stops if it's over your limit. Google needs a paid AI plan for this one |
 | **Restyle Clip** | Takes a clip you already made and changes it: relight it, change the weather, swap a background. Costs about 20 credits, and Flow shows no price beforehand, so this one always asks you first |
@@ -105,11 +108,12 @@ This is a limit in Flow itself, not something we can program around. The exact j
 
 | Name | What it does |
 |---|---|
-| **Voiceover Recorder** | Narration for free, at any length. Either Google AI Studio's text-to-speech (the same voices Flow has, and you can tell it *how* to read the line; keep that note short) or a voice already on your computer (macOS voices on a Mac, Windows' own voices on a PC) |
+| **Voiceover Recorder** | Narration for free, at any length. Either Kokoro, a voice that runs on your own computer (28 English voices and a speed setting; it downloads itself once, about 500 MB), or Google AI Studio's text-to-speech (the same voices Flow has, a free key, a daily limit, and you can tell it *how* to read the line; keep that note short) |
 | **Voice List** | Every narrator available to you |
 | **Captions** | Puts the spoken words on screen, the way short-form videos do, on wide or vertical videos. Your computer listens to the video with whisper.cpp, a free speech-to-text program, and times every word itself; nothing is uploaded. Five styles: big capitals where the word being said lights up, a coloured block behind the word being said, words appearing as they're said, classic subtitles, and white words on a dark band. Each can use normal letters, ALL CAPITALS or all lowercase. Works in about 100 languages, including Japanese and Chinese (written without spaces) and Arabic and Hebrew (right to left). Also writes a subtitle file for YouTube |
 | **Word Finder** | Listens to any video or audio on your computer and writes down every word with the moment it is said. Free, nothing uploaded. Used to check a voice take said the right words, and to cut it into lines |
 | **Film Cutter** | Joins clips into one film using FFmpeg, a free video toolkit: the clips you made, or any video you pick, in the order you choose. Lays the narration on top, adds a looping music bed, and lets you turn the clips' own sound down so it doesn't drown out the voice. Sizes everything to match your best clip, and can hold the last frame if the voice runs longer than the footage. A narration can also be placed line by line, so each sentence lands exactly when its title appears |
+| **Presenter Film** | Turns one recording of someone talking into an explainer: they fill the screen, or sit in a circle in the corner over another clip |
 
 ---
 
@@ -176,6 +180,7 @@ only falls back to one-at-a-time as a last resort.
 ## What you can do with it now
 
 - Generate 30–50 scenes in one sitting
+- Know the price before anything is made, and switch spending off altogether (set `FLOW_MCP_NO_SPEND=1`)
 - Keep a character looking identical across every shot
 - Animate between two stills you picked yourself
 - Carry on from the real last frame of a finished clip, so two clips play as one shot
@@ -207,6 +212,7 @@ The same goes for a job that seems to vanish while it is running. What Flow is h
 |---|---|
 | The program | `~/flow-mcp` |
 | Finished films and stills | `~/flow-mcp-out/<project name>` |
+| The record of every job | `~/.flow-mcp/jobs` |
 | The private Chrome profile | `~/.flow-mcp/chrome-profile` |
 | The control panel | Started by **Flow Studio.command** (Mac) or **Flow Studio.cmd** (Windows), opens on your computer only |
 | Sign in to Flow by hand | `npm run login` in the project folder |

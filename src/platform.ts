@@ -1,7 +1,7 @@
-import { execFileSync } from "node:child_process";
-import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { execFile, execFileSync } from "node:child_process";
+import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, extname, join, posix, win32 } from "node:path";
+import { basename, dirname, extname, join, posix, win32 } from "node:path";
 
 // Everything that differs between macOS, Windows and Linux lives here, so the rest of the code stays the same on all
 // three. macOS is the tested platform; the Windows and Linux branches are written to each system's own documented
@@ -15,6 +15,16 @@ export const BIN = IS_MAC ? "the Mac's Trash" : IS_WIN ? "the Recycle Bin" : "th
 
 export const FFMPEG_HINT = IS_MAC ? "brew install ffmpeg" : IS_WIN ? "winget install Gyan.FFmpeg" : "sudo apt install ffmpeg";
 
+export const FFMPEG = process.env.FLOW_MCP_FFMPEG ?? "ffmpeg";
+export const FFPROBE = process.env.FLOW_MCP_FFPROBE ?? "ffprobe";
+
+// The first line of `<tool> -version`, or undefined when it is not installed or does not run.
+export function toolVersion(tool: string): Promise<string | undefined> {
+  return new Promise((ok) => {
+    execFile(tool, ["-version"], { timeout: 10_000, windowsHide: true }, (err, stdout) => ok(err ? undefined : stdout.split(/\r?\n/)[0].trim()));
+  });
+}
+
 // PowerShell single-quoted string: the only character that needs escaping is the quote itself.
 export const psQuote = (s: string) => `'${s.replace(/'/g, "''")}'`;
 
@@ -25,6 +35,70 @@ export function powershell(script: string, timeout = 120_000): string {
     windowsHide: true,
   });
 }
+
+export function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0); // signal 0 only asks; it never stops anything
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM"; // there, but another user's
+  }
+}
+
+// When a process started, in ms, or undefined when the system does not say.
+export function processStartedAt(pid: number): number | undefined {
+  try {
+    const text = IS_WIN
+      ? powershell(`(Get-Process -Id ${pid}).StartTime.ToUniversalTime().ToString('o')`, 15_000)
+      : execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 5000, env: { ...process.env, LC_ALL: "C" } });
+    const at = Date.parse(text.trim());
+    return Number.isNaN(at) ? undefined : at;
+  } catch {
+    return undefined;
+  }
+}
+
+export interface LockHolder {
+  pid: number;
+  started: string;
+}
+
+// Who holds a lock file. A dead process holds nothing, and neither does one that started after the lock was written: its
+// number was used again (after a reboot, say). When the start time cannot be read, the holder counts as alive.
+export function readLock(file: string): { state: "free" } | ({ state: "held" | "stale" } & Partial<LockHolder>) {
+  let holder: Partial<LockHolder>;
+  try {
+    holder = JSON.parse(readFileSync(file, "utf8")) as Partial<LockHolder>;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? { state: "free" } : { state: "stale" };
+  }
+  const { pid, started } = holder;
+  if (!Number.isInteger(pid) || pid! <= 0 || !isAlive(pid!)) return { state: "stale", pid, started };
+  const since = pid === process.pid ? undefined : processStartedAt(pid!);
+  const reused = since !== undefined && since > Date.parse(started ?? "") + 5000;
+  return { state: reused ? "stale" : "held", pid, started };
+}
+
+// Takes the lock for this process, or returns who has it. The holder is never touched.
+export function takeLock(file: string): Partial<LockHolder> | undefined {
+  mkdirSync(dirname(file), { recursive: true });
+  for (let attempt = 0; ; attempt++) {
+    try {
+      writeFileSync(file, lockText(process.pid), { flag: "wx" });
+      return undefined;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST" || attempt >= 5) throw err;
+    }
+    const seen = readLock(file);
+    if (seen.state === "held") return seen.pid === process.pid ? undefined : { pid: seen.pid, started: seen.started };
+    if (seen.state === "stale") rmSync(file, { force: true });
+  }
+}
+
+const lockText = (pid: number) => JSON.stringify({ pid, started: new Date().toISOString() } satisfies LockHolder);
+
+// Hands a lock this process holds to another one (the Chrome it just started, which outlives it).
+export const passLock = (file: string, pid: number): void => writeFileSync(file, lockText(pid));
 
 // Whether two paths name the same file. Windows ignores upper and lower case, so Final.mp4 and final.mp4 are one file.
 export function samePath(a: string, b: string, platform: string = process.platform): boolean {

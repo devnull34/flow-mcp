@@ -192,6 +192,7 @@ agree on what is running. That API listens on 127.0.0.1 only and needs a per-run
 |---|---|
 | `flow_status` | Session state (signed in, project open, plan, credits left), queue, pacing, prompt playbook |
 | `flow_generate` | Queue scenes: prompt, image or video, model, aspect, duration, resolution, variants, first/last frame, reference images, `max_credits` cap per scene, `max_total_credits` cap for the call |
+| `flow_doctor` | What is wrong when something does not work: Chrome (local or remote), sign-in, hung tabs, ffmpeg, disk space, which process and version owns the Flow tab. Only looks, changes nothing |
 | `flow_wait` | Wait for jobs, or for the task id of a slow call; returns file paths and results. Answers within about 40 s, so call again until `finished` is true |
 | `flow_cancel` | Cancel a job that has not started |
 | `flow_retry` | Re-queue failed jobs with the same settings and file names (a failed tile is first retried inside Flow with its own free Retry button: `retries`, default 1). A job that was already submitted may have been charged, so it is skipped or refused until you have checked with `flow_reconcile` and pass `force: true`. Jobs left waiting by a restart are paused and start only when named; `resume: true` starts a queue that stopped because Flow warned about the account |
@@ -212,6 +213,11 @@ agree on what is running. That API listens on 127.0.0.1 only and needs a per-run
 | `flow_captions` | Burn spoken-word captions into any video, landscape or vertical, in one of five styles, at any height and size, in normal, capital or lowercase letters, in about 100 languages; returns the transcript so a misheard word can be fixed and the call repeated (local whisper.cpp, Chrome and FFmpeg, no credits) |
 | `flow_transcribe` | Hear the words in any video or audio on your computer, with each word's start and end time (local whisper.cpp, free) |
 | `flow_assemble` | Join clips into one MP4 (a project's clips, or any you list, in order) with optional music and voiceover, and separate volume for the clips' own sound. A voiceover can also be built line by line (`voice_lines`), each line cut from a take and placed at its own moment, for narration timed to on-screen titles (local FFmpeg, no credits) |
+
+**Knowing the price first:** `dry_run: true` on `flow_generate`, `flow_extend`, `flow_edit` or `flow_continue` checks the
+request against Flow and returns its price and settings without generating (Flow shows no price for the last two).
+`FLOW_MCP_NO_SPEND=1` refuses every paid call, from an assistant and from Studio alike; dry runs and free images made
+with `flow_agent_images` still work.
 
 **Never paying twice:** every job is written to `~/.flow-mcp/jobs` before Start is pressed. After a restart nothing
 runs by itself: waiting jobs come back `paused`, and one that was under way comes back `interrupted` for
@@ -255,12 +261,19 @@ key → Save key**. It's checked with Google before it's saved, and stored only 
 - Any Google account language works. The server finds Flow's buttons by their English names, so its
   Chrome window always shows Flow in English (it adds `?hl=en` to the address). Your account's own
   language setting is never changed, and prompts can be written in any language.
+- Every tool answers with readable text and, for programs, `{ ok, code, message, details }`. An error's `details` say
+  whether anything was `charged` and the `next_action`; a timeout is never marked as safe to repeat.
+- Several assistants can be open at once: the first one's flow-mcp process owns the Flow tab and the others hand their
+  calls to it. When its app closes, it finishes the job under way and ends, and the next call from another one takes over.
 - Environment variables: `GEMINI_API_KEY`, `FLOW_MCP_PORT` (8787), `FLOW_MCP_OUTPUT`,
   `FLOW_MCP_HOME`, `FLOW_MCP_CDP_PORT` (9333), `FLOW_MCP_CHROME`, `FLOW_MCP_PAUSE_MIN_S`,
-  `FLOW_MCP_PAUSE_MAX_S`, `FLOW_MCP_HEADLESS` (1 = no window), `FLOW_MCP_REMOTE_CHROME`, `FLOW_MCP_REMOTE_DOWNLOADS`.
+  `FLOW_MCP_PAUSE_MAX_S`, `FLOW_MCP_HEADLESS` (1 = no window), `FLOW_MCP_NO_SPEND` (1 = never spend credits),
+  `FLOW_MCP_FFMPEG`, `FLOW_MCP_FFPROBE`, `FLOW_MCP_CDP_URL`, `FLOW_MCP_REMOTE_CHROME`, `FLOW_MCP_REMOTE_DOWNLOADS`.
 - Chrome on another computer (its CDP port tunnelled to this one): finished downloads are copied back over the same
   connection. This is detected when the two computers run different systems; set `FLOW_MCP_REMOTE_CHROME=1` when they
-  run the same one. `FLOW_MCP_REMOTE_DOWNLOADS` is the folder used on that computer (`/tmp/flow-mcp-downloads`).
+  run the same one, or `FLOW_MCP_CDP_URL` (such as `http://10.0.0.2:9333`) to reach it without a tunnel. **Set one of the
+  two for any remote Chrome:** then a dropped tunnel is reported, instead of a local Chrome being opened in its place.
+  `FLOW_MCP_REMOTE_DOWNLOADS` is the folder used on that computer (`/tmp/flow-mcp-downloads`).
 
 ## If something goes wrong
 
@@ -269,9 +282,17 @@ key → Save key**. It's checked with Google before it's saved, and stored only 
 | Mac: the server will not start, `EPERM: operation not permitted` | The folder is in a macOS-protected location. Move it out of `~/Desktop`, `~/Documents` or `~/Downloads` and update the path in your Claude config |
 | *"Not signed in"* or *"no project open"* | Run `npm run login`, sign in, open a Flow project, leave the window open |
 | A clip generated but no file arrived | The media is still in Flow. `flow_download` pulls it back for nothing. Never re-generate and pay twice |
+| Anything else | Ask your assistant to run `flow_doctor` |
 | Everything times out | The Chrome window was closed, or the machine slept. Reopen it with `npm run login` |
 
 ---
+
+## As a plugin
+
+The folder is also a plugin for Antigravity (`plugin.json`, `mcp_config.json`) and Claude Code (`.claude-plugin/`), with a
+skill (`skills/flow-mcp`) that teaches the assistant the spending rules. The built server is not part of the repository, so
+in a fresh clone run `npm install` and `npm run build` before enabling it. Use the plugin or the manual setup above, not
+both.
 
 ## Updating
 

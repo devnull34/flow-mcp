@@ -24,3 +24,11 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+      # Paths with a drive letter break ffmpeg filters that Macs and Linux run happily, so the real ffmpeg runs here.
+      - name: ffmpeg smoke test (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          choco install ffmpeg --no-progress -y
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run smoke:ffmpeg

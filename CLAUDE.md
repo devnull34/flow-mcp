@@ -945,3 +945,20 @@ The preview tool could not read the project while it lived in ~/Desktop; check t
   4. attemptParams (core.ts) fills in reference_previous / chain_previous / clip frames on a copy for each attempt; never write
      them into job.params.
   5. TODO B3: fetching a tile's media URL as a fallback waits for a quality comparison with menu downloads.
+- PHASE 4 (2026-12-31; unit-tested with real processes, and ffmpeg 9.1 run on Windows; dry runs and flow_doctor NOT yet run against live
+  Flow or a real Chrome):
+  1. The owner answers handed-over calls (header x-flow-async) with 202 + task_id after 1 s; remote.ts polls /api/tasks/<id>.
+     The panel sends no header and still waits. A client takes over ONLY on ECONNREFUSED. A call cut off after it was handed
+     over is OUTCOME_UNKNOWN, charged "maybe". A new option that protects money goes in the owner's `features` list AND in
+     RemoteCore.paid, or an older owner drops it silently.
+  2. stdin closing ends the process: no new work (OWNER_CLOSING), the running job is finished, queued ones are paused, and only
+     then the port is let go. Never let the port go earlier: two processes would drive the tab.
+  3. Errors: throw FlowError(code, message, details) when a caller can act on it; describeError (errors.ts) does the rest.
+     Tools that can charge go through spend() in index.ts and assertMaySpend in core.ts; markSubmitted is the last check.
+  4. dry_run runs the normal driver with params.dry_run and returns before anything is uploaded, typed or saved. A new paid driver
+     must do the same; pressStart and markSubmitted throw on a dry run.
+  5. Status lists come from jobList: everything unsettled plus 10 finished. Status without `detailed` still reads the credits;
+     detailed: false skips that (what the panel polls with).
+  6. chrome-profile.lock names the Chrome (or the process opening it). Nobody is ever killed over it.
+  7. A remote Chrome needs FLOW_MCP_REMOTE_CHROME=1 or FLOW_MCP_CDP_URL, or a dropped tunnel still opens a local Chrome.
+  8. The version lives in package.json; plugin.json and .claude-plugin/plugin.json repeat it and a test compares them.

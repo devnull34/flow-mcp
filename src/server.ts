@@ -6,8 +6,9 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { CACHE_DIR as CAPTIONS_DIR } from "./captions.js";
 import { HOME_DIR } from "./chrome.js";
-import { BusyError } from "./mutex.js";
 import { OUTPUT_ROOT, shapes, strictInputs, type Core } from "./core.js";
+import { FlowError, describeError, mayCharge, noSpend, type ErrorDetails } from "./errors.js";
+import { VERSION } from "./version.js";
 
 export const PORT = Number(process.env.FLOW_MCP_PORT ?? 8787);
 export const TOKEN_FILE = join(HOME_DIR, "token");
@@ -73,13 +74,80 @@ export function sendMedia(req: IncomingMessage, res: ServerResponse, file: strin
   send();
 }
 
+// Calls handed over by another process. A request that stays open for minutes dies on fetch's own limits while the work
+// carries on, so the caller gets a task id at once and asks for the result in short requests.
+export type TaskState =
+  | { task_id: string; status: "running" }
+  | { task_id: string; status: "done"; result: unknown }
+  | { task_id: string; status: "failed"; error: string; code: string; details: ErrorDetails };
+
+interface Task {
+  state: TaskState;
+  work: Promise<unknown>;
+  endedAt?: number;
+  collected?: boolean;
+}
+
+export class TaskRegistry {
+  private tasks = new Map<string, Task>();
+
+  constructor(private keepMs = 3600_000) {}
+
+  // Starts watching `work`. Quick work is answered straight away: the finished state comes back instead of a running one.
+  async start(work: Promise<unknown>, charges = false, graceMs = 1000): Promise<TaskState> {
+    for (const [id, t] of this.tasks) if (t.endedAt && Date.now() - t.endedAt > this.keepMs) this.tasks.delete(id);
+    const task_id = `owner-${randomBytes(6).toString("hex")}`;
+    const entry: Task = { state: { task_id, status: "running" }, work };
+    entry.work = work.then(
+      (result) => (entry.state = { task_id, status: "done", result }),
+      (err) => {
+        const { message, code, details } = describeError(err, charges);
+        entry.state = { task_id, status: "failed", error: message, code, details };
+      },
+    ).then(() => (entry.endedAt = Date.now()));
+    this.tasks.set(task_id, entry);
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([entry.work, new Promise((r) => (timer = setTimeout(r, graceMs)))]);
+    clearTimeout(timer);
+    if (entry.state.status !== "running") this.tasks.delete(task_id);
+    return entry.state;
+  }
+
+  // Kept after it is read, in case the answer is lost on the way.
+  get(id: string): TaskState | undefined {
+    const t = this.tasks.get(id);
+    if (t?.endedAt) t.collected = true;
+    return t?.state;
+  }
+
+  // Every task has ended, and its caller has the answer or had `graceMs` to fetch it.
+  async drain(graceMs = 10_000): Promise<void> {
+    await Promise.all([...this.tasks.values()].map((t) => t.work));
+    const deadline = Date.now() + graceMs;
+    while (Date.now() < deadline && [...this.tasks.values()].some((t) => !t.collected && Date.now() - (t.endedAt ?? 0) < graceMs)) await new Promise((r) => setTimeout(r, 250));
+  }
+}
+
+// What still answers while the process is closing down: looking, not doing.
+const WHILE_CLOSING = new Set(["status", "wait", "cancel", "doctor", "outputs", "voices", "techniques"]);
+
+export type OwnedCore = Core & { restore?: () => void; busy?: () => boolean; drain?: () => Promise<void> };
+
+let closeOwned: (() => Promise<void>) | undefined;
+
+// Ends this process's ownership: no new work, the job under way is finished, then the port is let go. It keeps the port
+// until then, so no other process can start driving the Flow tab in the middle of a job.
+export const closeServer = (): Promise<void> => closeOwned?.() ?? Promise.resolve();
+
 export type ServerRole = "owner" | "client" | "none";
 
 // Serves the Studio panel and a JSON API on localhost. Returns "client" when another flow-mcp process already
 // owns the port (that process owns the Flow tab and the queue), "none" when the port is taken by something else.
-export async function startServer(core: Core & { restore?: () => void }): Promise<ServerRole> {
+export async function startServer(core: OwnedCore): Promise<ServerRole> {
   mkdirSync(UPLOAD_DIR, { recursive: true });
   const token = randomBytes(24).toString("hex");
+  const tasks = new TaskRegistry();
+  let closing = false;
   const allowedHosts = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`]);
 
   const server = createServer(async (req, res) => {
@@ -88,7 +156,10 @@ export async function startServer(core: Core & { restore?: () => void }): Promis
       if (!allowedHosts.has(req.headers.host ?? "")) return json(res, 403, { error: "Bad host." });
       const url = new URL(req.url ?? "/", `http://${req.headers.host}`);
 
-      if (req.method === "GET" && url.pathname === "/api/health") return json(res, 200, { name: "flow-mcp", features: ["max_total_credits", "idempotency_key", "expected_seconds", "reconcile"] });
+      if (req.method === "GET" && url.pathname === "/api/health") {
+        const features = ["max_total_credits", "idempotency_key", "expected_seconds", "reconcile", "tasks", "dry_run"];
+        return json(res, 200, { name: "flow-mcp", version: VERSION, pid: process.pid, busy: core.busy?.() ?? false, closing, no_spend: noSpend(), features });
+      }
       if (url.pathname === "/favicon.ico") return void res.writeHead(204).end();
       if (req.method === "GET" && url.pathname === "/") {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
@@ -107,20 +178,37 @@ export async function startServer(core: Core & { restore?: () => void }): Promis
         return json(res, 200, { path });
       }
 
+      const task = req.method === "GET" && url.pathname.match(/^\/api\/tasks\/([\w-]+)$/)?.[1];
+      if (task) {
+        const state = tasks.get(task);
+        return state ? json(res, 200, state) : json(res, 404, { error: `No task ${task} here.`, code: "NO_SUCH_TASK" });
+      }
+
       const method = url.pathname.match(/^\/api\/(\w+)$/)?.[1] as keyof Core | undefined;
       if (req.method === "POST" && method && typeof core[method] === "function") {
         const raw = (await readBody(req, 1024 * 1024)).toString() || "{}";
         const shape = (shapes as Record<string, z.ZodRawShape>)[method];
         const schema = (strictInputs as Record<string, z.ZodType>)[method] ?? (shape && z.object(shape));
         const args = schema?.parse(JSON.parse(raw));
-        return json(res, 200, await (core[method] as (a: unknown) => Promise<unknown>)(args));
+        if (closing && !WHILE_CLOSING.has(method)) {
+          throw new FlowError("OWNER_CLOSING", "The flow-mcp process that owns the Flow tab is closing down, so nothing was started. Call again in a moment: another process takes over.", { charged: "no", next_action: "retry", phase: "refused" });
+        }
+        const work = (core[method] as (a: unknown) => Promise<unknown>)(args);
+        // Only another flow-mcp process asks for this; the panel waits for its answer.
+        if (req.headers["x-flow-async"] !== "1") return json(res, 200, await work);
+        const state = await tasks.start(work, mayCharge(method, args));
+        if (state.status === "running") return json(res, 202, state);
+        return state.status === "done" ? json(res, 200, state.result) : json(res, 400, state);
       }
       json(res, 404, { error: "Not found." });
     } catch (err) {
       if (res.headersSent) return void res.destroy();
-      const message = err instanceof z.ZodError ? err.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") : err instanceof Error ? err.message : String(err);
-      if (err instanceof BusyError) return json(res, 409, { error: message, code: err.code, running_tool: err.running_tool });
-      json(res, 400, { error: message });
+      if (err instanceof z.ZodError) {
+        const error = err.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ");
+        return json(res, 400, { error, code: "BAD_INPUT", details: { charged: "no", next_action: "fix_input", phase: "refused" } });
+      }
+      const { message, code, details } = describeError(err);
+      json(res, code === "BUSY" ? 409 : 400, { error: message, code, details, running_tool: details.running_tool });
     }
   });
 
@@ -135,6 +223,13 @@ export async function startServer(core: Core & { restore?: () => void }): Promis
   if (listening) {
     mkdirSync(HOME_DIR, { recursive: true });
     writeFileSync(TOKEN_FILE, token, { mode: 0o600 });
+    closeOwned = async () => {
+      closing = true;
+      await core.drain?.();
+      await tasks.drain();
+      server.close();
+      server.closeAllConnections();
+    };
     return "owner";
   }
   // The port is taken. Who has it matters enormously: becoming a second LOCAL core means two processes drive the same

@@ -3,6 +3,8 @@ import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { chromium, type Browser, type Page } from "playwright-core";
+import { FlowError } from "./errors.js";
+import { passLock, takeLock } from "./platform.js";
 
 export const FLOW_URL = "https://flow.google.com/";
 // Flow's buttons are found by their English names ("Start generation", "Download"...), so Flow has to show in English
@@ -14,11 +16,17 @@ export const inEnglish = (url: string): string => {
   u.searchParams.set("hl", "en");
   return u.toString();
 };
-const FLOW_HOSTS = /^https:\/\/(flow\.google\.com|labs\.google\/fx)/;
+export const FLOW_HOSTS = /^https:\/\/(flow\.google\.com|labs\.google\/fx)/;
 export const HOME_DIR = process.env.FLOW_MCP_HOME ?? join(homedir(), ".flow-mcp");
 export const PROFILE_DIR = join(HOME_DIR, "chrome-profile");
 export const CDP_PORT = Number(process.env.FLOW_MCP_CDP_PORT ?? 9333);
-const CDP_URL = `http://127.0.0.1:${CDP_PORT}`;
+// FLOW_MCP_CDP_URL points at a Chrome someone else runs, such as one on another computer.
+export const CDP_URL = (process.env.FLOW_MCP_CDP_URL ?? `http://127.0.0.1:${CDP_PORT}`).replace(/\/+$/, "");
+// Says who has the Chrome profile, so two flow-mcp processes never open it twice.
+export const PROFILE_LOCK = join(HOME_DIR, "chrome-profile.lock");
+
+// Whether the Chrome we drive is not ours to start: then a dead connection is an error, never a reason to open a local one.
+export const chromeIsElsewhere = (env: NodeJS.ProcessEnv = process.env): boolean => env.FLOW_MCP_REMOTE_CHROME === "1" || Boolean(env.FLOW_MCP_CDP_URL);
 
 const CHROME_PATHS = [
   process.env.FLOW_MCP_CHROME,
@@ -32,7 +40,7 @@ const CHROME_PATHS = [
 
 let browser: Browser | null = null;
 
-async function cdpUp(): Promise<boolean> {
+export async function cdpUp(): Promise<boolean> {
   try {
     const res = await fetch(`${CDP_URL}/json/version`, { signal: AbortSignal.timeout(1500) });
     return res.ok;
@@ -79,9 +87,41 @@ export async function closeChrome(): Promise<void> {
   throw new Error(`The windowless Chrome on port ${CDP_PORT} did not close. Quit it, then run this again.`);
 }
 
+// Whether Chrome answers. A tunnel to another computer drops for a moment now and then, so that one gets three tries.
+export async function reachChrome(up: () => Promise<boolean> = cdpUp, elsewhere = chromeIsElsewhere(), backoffMs = 500): Promise<boolean> {
+  for (let attempt = 1; ; attempt++) {
+    if (await up()) return true;
+    if (!elsewhere) return false;
+    if (attempt === 3) break;
+    await new Promise((r) => setTimeout(r, backoffMs * attempt));
+  }
+  throw new FlowError("REMOTE_CHROME_UNREACHABLE", `The remote Chrome does not answer at ${CDP_URL} (3 tries). Check that Chrome runs on that computer and that the tunnel to it is up. No local Chrome was opened, and nothing was generated.`, {
+    charged: "no",
+    next_action: "retry",
+  });
+}
+
+async function waitForCdp(seconds: number): Promise<boolean> {
+  for (let i = 0; i < seconds * 2; i++) {
+    if (await cdpUp()) return true;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return false;
+}
+
 async function launchChrome(): Promise<void> {
   const chromePath = chromeExecutable();
   mkdirSync(PROFILE_DIR, { recursive: true });
+  const holder = takeLock(PROFILE_LOCK);
+  if (holder) {
+    // Another process may be opening it right now.
+    if (await waitForCdp(20)) return;
+    throw new FlowError("PROFILE_LOCKED", `The Flow Chrome profile is in use by process ${holder.pid} (since ${holder.started}), but no Chrome answers on port ${CDP_PORT}. Nothing was closed. Quit that Chrome window or process, then call again. (Lock file: ${PROFILE_LOCK})`, {
+      charged: "no",
+      next_action: "retry",
+      holder_pid: holder.pid,
+    });
+  }
   const args = [
     `--user-data-dir=${PROFILE_DIR}`,
     `--remote-debugging-port=${CDP_PORT}`,
@@ -91,17 +131,17 @@ async function launchChrome(): Promise<void> {
     inEnglish(FLOW_URL),
   ];
   const child = spawn(chromePath, args, { detached: true, stdio: "ignore" });
+  child.on("error", (err) => console.error(`[flow-mcp] could not start Chrome: ${err.message}`));
   child.unref();
-  for (let i = 0; i < 40; i++) {
-    if (await cdpUp()) return;
-    await new Promise((r) => setTimeout(r, 500));
-  }
+  // From here Chrome itself holds the profile: it outlives this process.
+  if (child.pid) passLock(PROFILE_LOCK, child.pid);
+  if (await waitForCdp(20)) return;
   throw new Error(`Chrome started but CDP port ${CDP_PORT} never came up.`);
 }
 
 export async function getBrowser(): Promise<Browser> {
   if (browser?.isConnected()) return browser;
-  if (!(await cdpUp())) await launchChrome();
+  if (!(await reachChrome())) await launchChrome();
   try {
     browser = await chromium.connectOverCDP(CDP_URL);
   } catch (e) {

@@ -1,0 +1,9 @@
+{
+  "name": "flow-mcp",
+  "displayName": "Flow MCP",
+  "version": "0.2.0",
+  "description": "Drives Google Flow in your own signed-in Chrome: images, video, characters, narration, captions and the final cut, with spending caps. From a fresh clone, run `npm install` and `npm run build` in the plugin folder first.",
+  "author": { "name": "devnull34" },
+  "license": "ISC",
+  "keywords": ["google-flow", "video", "mcp"]
+}

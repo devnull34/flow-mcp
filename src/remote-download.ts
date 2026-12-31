@@ -11,7 +11,7 @@
 import { closeSync, existsSync, mkdirSync, openSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import type { CDPSession, Page } from "playwright-core";
-import { HOME_DIR, chromeUserAgent, getBrowser } from "./chrome.js";
+import { CDP_URL, HOME_DIR, chromeUserAgent, getBrowser } from "./chrome.js";
 
 // A folder on Chrome's computer, in that computer's own path style. Chrome creates it.
 const REMOTE_DIR = process.env.FLOW_MCP_REMOTE_DOWNLOADS ?? "/tmp/flow-mcp-downloads";
@@ -66,8 +66,10 @@ let remote = false; // Chrome runs on another computer
 const tracker = new DownloadTracker();
 
 // Chrome names its own system in its user agent; a different one from ours means it is not on this computer. Two
-// computers with the same system look alike, so FLOW_MCP_REMOTE_CHROME=1 (or 0) settles it by hand.
-export function isRemoteChrome(userAgent: string, platform: string = process.platform, override = process.env.FLOW_MCP_REMOTE_CHROME): boolean {
+// computers with the same system look alike, so FLOW_MCP_REMOTE_CHROME=1 (or 0) settles it by hand, and so does a
+// FLOW_MCP_CDP_URL on another host.
+const otherHost = !["127.0.0.1", "localhost", "[::1]"].includes(new URL(CDP_URL).hostname);
+export function isRemoteChrome(userAgent: string, platform: string = process.platform, override = process.env.FLOW_MCP_REMOTE_CHROME ?? (otherHost ? "1" : undefined)): boolean {
   if (override === "1" || override === "0") return override === "1";
   const theirs = /Windows/.test(userAgent) ? "win32" : /Macintosh/.test(userAgent) ? "darwin" : /Linux|CrOS/.test(userAgent) ? "linux" : undefined;
   return theirs !== undefined && theirs !== platform;

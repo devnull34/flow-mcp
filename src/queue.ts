@@ -10,6 +10,9 @@ export type JobStatus = "queued" | "running" | "done" | "failed" | "cancelled" |
 export type Charged = "no" | "maybe" | "yes";
 export type NextAction = "retry" | "reconcile" | "fix_input" | "reauth";
 
+// FLOW_MCP_NO_SPEND=1: nothing that can cost credits runs in this process, whoever asks.
+export const noSpend = (env: NodeJS.ProcessEnv = process.env): boolean => env.FLOW_MCP_NO_SPEND === "1";
+
 // The number in a Flow credit text ("1,200 credits" -> 1200). Null when there is not exactly one plain whole number,
 // so callers stop instead of guessing: /\d+/ read "1,200 credits" as 1.
 export function parseCredits(text: string): number | null {
@@ -69,6 +72,8 @@ export interface SceneParams {
   type: "video" | "image";
   max_credits: number;
   budget?: CreditBudget;
+  // Only read the price and settings: Start generation is never pressed.
+  dry_run?: boolean;
   duration?: number;
   resolution?: "360p" | "720p";
   model?: string;
@@ -125,6 +130,8 @@ export interface Job {
   media_ids?: string[];
   // The Flow project (uuid) it was submitted in.
   flow_project?: string;
+  // Dry run only: the settings Flow showed.
+  settings?: Record<string, unknown>;
   // A warning Flow showed while the job ran.
   notice?: Notice;
   idempotency_key?: string;
@@ -153,6 +160,9 @@ export function persist(job: Job): void {
 // Call right BEFORE the click that spends credits: if the click itself throws, it may still have landed. The record is
 // on disk before this returns, and when it cannot be written it throws, so nothing is ever bought without a trace.
 export function markSubmitted(job: Job, quote?: number): void {
+  // The last line of defence, whatever called this: a dry run or a no-spend process never reaches the click.
+  if (job.params.dry_run) throw new Error("This is a dry run, so nothing was generated.");
+  if (noSpend() && (job.params.type === "video" || quote)) throw new Error("FLOW_MCP_NO_SPEND=1 is set, so nothing was generated.");
   const earlier = { submitted: job.submitted, charged: job.charged, phase: job.phase, credits: job.credits, spent_credits: job.spent_credits };
   job.params.budget?.spend(quote);
   job.submitted = true;
@@ -195,7 +205,7 @@ export function retryBlocked(job: Job): string | undefined {
 }
 
 // What to do about a failure that happened before anything was submitted.
-function nextAction(error: string): NextAction {
+export function nextAction(error: string): NextAction {
   if (/not signed in|npm run login/i.test(error)) return "reauth";
   if (/max_credits|max_total_credits|no video whose title|not found|not accept|has no "|is outside that|comes only in/i.test(error)) return "fix_input";
   return "retry";
@@ -220,6 +230,8 @@ export class JobQueue {
   // Settled jobs from an earlier run: kept for idempotency keys and chaining, left out of recent().
   private old = new Set<string>();
   pausedReason: string | null = null;
+  // This process is closing down: the running job is finished, nothing else starts.
+  private draining = false;
   // Why the whole queue is stopped (Flow warned about the account), or null.
   stopped: string | null = null;
 
@@ -251,7 +263,26 @@ export class JobQueue {
     return this.list().reverse().find((j) => j.idempotency_key === key && !((j.status === "failed" || j.status === "cancelled") && !retryBlocked(j)));
   }
 
+  get running(): Job | undefined {
+    return this.list().find((j) => j.status === "running");
+  }
+
+  // Lets the running job finish and pauses the ones behind it, for flow_retry in the next process.
+  async drain(): Promise<void> {
+    this.draining = true;
+    this.pauseQueued();
+    while (this.running) await new Promise((r) => setTimeout(r, 250));
+  }
+
+  private pauseQueued(): void {
+    for (const job of this.list().filter((j) => j.status === "queued")) {
+      job.status = "paused";
+      persist(job);
+    }
+  }
+
   assertNotStopped(): void {
+    if (this.draining) throw new Error("This flow-mcp process is closing down, so nothing was started. Call again in a moment.");
     if (this.stopped) throw new Error(`The queue is stopped, so nothing was started. ${this.stopped} When that is settled, call flow_retry with resume: true.`);
   }
 
@@ -263,10 +294,7 @@ export class JobQueue {
     } catch (err) {
       console.error(`[flow-mcp] could not save that the queue is stopped: ${err instanceof Error ? err.message : err}`);
     }
-    for (const job of this.list().filter((j) => j.status === "queued")) {
-      job.status = "paused";
-      persist(job);
-    }
+    this.pauseQueued();
   }
 
   resume(): void {
@@ -383,7 +411,7 @@ export class JobQueue {
           job.error = err instanceof Error ? err.message : String(err);
           // Failed tiles are already retried inside Flow (its own Retry button); only an agent that produced nothing
           // is re-queued here. Timeouts are never retried automatically: they may still have spent credits.
-          const retryable = !job.submitted && /agent finished without creating/i.test(job.error);
+          const retryable = !this.draining && !job.submitted && /agent finished without creating/i.test(job.error);
           job.charged = job.submitted ? "maybe" : "no";
           job.next_action = job.submitted ? "reconcile" : (job.next_action ?? nextAction(job.error));
           job.status = retryable && job.attempts <= (job.params.retries ?? 1) ? "queued" : "failed";

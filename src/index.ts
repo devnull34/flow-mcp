@@ -3,26 +3,30 @@ import { randomUUID } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { LocalCore, shapes, strictInputs, type Core } from "./core.js";
-import { BusyError } from "./mutex.js";
+import { failure, success, type ToolResult } from "./envelope.js";
+import { assertMaySpend, describeError } from "./errors.js";
 import { PLAYBOOK } from "./playbook.js";
 import { RemoteCore } from "./remote.js";
-import { PORT, startServer } from "./server.js";
+import { PORT, closeServer, startServer } from "./server.js";
+import { VERSION } from "./version.js";
 
 const local = new LocalCore();
 const role = await startServer(local);
-const core: Core = role === "client" ? new RemoteCore() : local;
+const core: Core = role === "client" ? new RemoteCore(async () => ({ role: await startServer(local), core: local })) : local;
 const studio = role === "none" ? undefined : `http://127.0.0.1:${PORT}`;
 
-const server = new McpServer({ name: "flow-mcp", version: "0.2.0" });
+const server = new McpServer({ name: "flow-mcp", version: VERSION });
 
-type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
-const reply = async (work: Promise<unknown>, extra: object = {}): Promise<ToolResult> => {
+const reply = (work: Promise<unknown>, extra: object = {}): Promise<ToolResult> => work.then((data) => success(data, extra), (err) => failure(err));
+
+// For the tools that can spend credits: refused here under FLOW_MCP_NO_SPEND=1 (and again in core.ts), and a call that is
+// cut off is reported as possibly charged. A dry run is neither.
+const spend = async <A extends { dry_run?: boolean }>(tool: string, args: A, run: (a: A) => Promise<unknown>): Promise<ToolResult> => {
   try {
-    const data = await work;
-    const body = Array.isArray(data) ? data : { ...(data as object), ...extra };
-    return { content: [{ type: "text", text: JSON.stringify(body, null, 2) }] };
+    if (!args.dry_run) assertMaySpend(tool);
+    return success(await patient(tool, run(args), !args.dry_run));
   } catch (err) {
-    return { content: [{ type: "text", text: JSON.stringify({ error: err instanceof Error ? err.message : String(err), ...(err instanceof BusyError ? { code: err.code, running_tool: err.running_tool } : {}) }, null, 2) }], isError: true };
+    return failure(err, !args.dry_run);
   }
 };
 
@@ -33,10 +37,12 @@ const reply = async (work: Promise<unknown>, extra: object = {}): Promise<ToolRe
 // FLOW_MCP_PATIENCE_MS lowers it for an app with a shorter limit (and lets a test reach the slow path quickly).
 const PATIENCE_MS = Number(process.env.FLOW_MCP_PATIENCE_MS ?? 45_000);
 const WAIT_MS = Math.max(5_000, PATIENCE_MS - 5_000);
-type Task = { task_id: string; tool: string; started: string; status: "running" | "done" | "failed"; result?: unknown; error?: string };
+type Task = { task_id: string; tool: string; started: string; status: "running" | "done" | "failed"; result?: unknown; error?: string; code?: string; details?: object };
 const tasks = new Map<string, Task>();
+// Calls still being carried out, waited for before this process ends.
+const working = new Set<Promise<void>>();
 
-const patient = async (tool: string, work: Promise<unknown>): Promise<unknown> => {
+const patient = async (tool: string, work: Promise<unknown>, charges = false): Promise<unknown> => {
   const task: Task = { task_id: `task-${randomUUID().slice(0, 8)}`, tool, started: new Date().toISOString(), status: "running" };
   const settled = work.then(
     (result) => {
@@ -45,9 +51,12 @@ const patient = async (tool: string, work: Promise<unknown>): Promise<unknown> =
     },
     (err) => {
       task.status = "failed";
-      task.error = err instanceof Error ? err.message : String(err);
+      const { message, code, details } = describeError(err, charges);
+      Object.assign(task, { error: message, code, details });
     },
   );
+  working.add(settled);
+  void settled.then(() => working.delete(settled));
   let timer: NodeJS.Timeout | undefined;
   const late = new Promise<"late">((r) => (timer = setTimeout(() => r("late"), PATIENCE_MS)));
   const first = await Promise.race([settled.then(() => "settled" as const), late]);
@@ -62,7 +71,7 @@ const patient = async (tool: string, work: Promise<unknown>): Promise<unknown> =
 };
 
 // Task ids are answered from here, queued job ids by the queue; either way the call comes back inside the app's limit.
-async function waitFor({ job_ids, timeout_seconds }: { job_ids?: string[]; timeout_seconds: number }): Promise<unknown> {
+async function waitFor({ job_ids, timeout_seconds, detailed }: { job_ids?: string[]; timeout_seconds: number; detailed?: boolean }): Promise<unknown> {
   const deadline = Date.now() + Math.min(timeout_seconds * 1000, WAIT_MS);
   const isTask = (id: string) => tasks.has(id) || id.startsWith("task-");
   const mine = (job_ids ?? []).filter(isTask);
@@ -81,7 +90,7 @@ async function waitFor({ job_ids, timeout_seconds }: { job_ids?: string[]; timeo
   const tasksFinished = done.every((t) => t.status !== "running");
   if (mine.length && !jobs?.length) return { finished: tasksFinished, tasks: done };
   const left = Math.max(5, Math.floor((deadline - Date.now()) / 1000));
-  const queued = (await core.wait({ job_ids: jobs, timeout_seconds: left })) as { finished: boolean };
+  const queued = (await core.wait({ job_ids: jobs, timeout_seconds: left, detailed })) as { finished: boolean };
   return mine.length ? { ...queued, finished: queued.finished && tasksFinished, tasks: done } : queued;
 }
 
@@ -90,7 +99,7 @@ server.registerTool(
   {
     title: "Flow status",
     description:
-      "Check the Flow Chrome session (signed in, project open, plan, credits left) and the generation queue. The plan and credits are only read while nothing else is using the Flow tab (flow.passive is true when they were skipped). stopped means Flow warned about the account and nothing will run until the user has looked. Call this first; it says what the user must fix before generating, and returns the prompt playbook.",
+      "Check the Flow Chrome session (signed in, project open, plan, credits left) and the generation queue. The plan and credits are only read while nothing else is using the Flow tab (flow.passive is true when they were skipped). stopped means Flow warned about the account and nothing will run until the user has looked. Call this first; it says what the user must fix before generating, and returns the prompt playbook. Lists unfinished jobs and the 10 most recently finished ones with prompts cut short; detailed: true lists everything.",
     inputSchema: shapes.status,
     annotations: { readOnlyHint: true, openWorldHint: true },
   },
@@ -98,15 +107,27 @@ server.registerTool(
 );
 
 server.registerTool(
+  "flow_doctor",
+  {
+    title: "Check the setup",
+    description:
+      "Find out why something does not work: is Chrome reachable (local or remote) and with a window, is Flow signed in, does a hung tab block everything, are ffmpeg and ffprobe there, disk space, which version and process owns the Flow tab, and is spending switched off (FLOW_MCP_NO_SPEND). Free, takes a few seconds, also works while a job runs. It only looks: it opens, closes and changes nothing. `problems` says what to fix, in words for the user.",
+    inputSchema: shapes.doctor,
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+  },
+  () => reply(core.doctor()),
+);
+
+server.registerTool(
   "flow_generate",
   {
     title: "Queue Flow generations",
     description:
-      "Queue one clip or image per scene in the open Flow project. Runs one at a time with human-like pauses and spends the user's Google AI credits (per video, at 720p: Omni 1.2 Flash 3 a second up to 10 s and 6 a second after, so 30 for 10 s and 60 for 15 s; at 360p a third of that; Veo 3.1 Lite 5-10 for 8 s depending on the plan; images 0). Each scene is checked against max_credits using Flow's own quote before anything is spent; max_total_credits caps the whole call. Returns job ids immediately; use flow_wait for results.",
+      "Queue one clip or image per scene in the open Flow project. Runs one at a time with human-like pauses and spends the user's Google AI credits (per video, at 720p: Omni 1.2 Flash 3 a second up to 10 s and 6 a second after, so 30 for 10 s and 60 for 15 s; at 360p a third of that; Veo 3.1 Lite 5-10 for 8 s depending on the plan; images 0). Each scene is checked against max_credits using Flow's own quote before anything is spent; max_total_credits caps the whole call. dry_run: true returns the price and settings without generating. Returns job ids immediately; use flow_wait for results.",
     inputSchema: strictInputs.generate,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
-  (args) => reply(core.generate(args)),
+  (args) => spend("flow_generate", args, (a) => core.generate(a)),
 );
 
 server.registerTool(
@@ -140,7 +161,7 @@ server.registerTool(
     inputSchema: strictInputs.retry,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
-  (args) => reply(core.retry(args)),
+  (args) => core.retry(args).then((data) => success(data), (err) => failure(err, true)),
 );
 
 server.registerTool(
@@ -199,7 +220,7 @@ server.registerTool(
     inputSchema: strictInputs.edit,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
-  (args) => reply(core.edit(args)),
+  (args) => spend("flow_edit", args, (a) => core.edit(a)),
 );
 
 server.registerTool(
@@ -211,7 +232,7 @@ server.registerTool(
     inputSchema: strictInputs.extend,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
-  (args) => reply(core.extend(args)),
+  (args) => spend("flow_extend", args, (a) => core.extend(a)),
 );
 
 server.registerTool(
@@ -223,7 +244,7 @@ server.registerTool(
     inputSchema: strictInputs.continue_shot,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
-  (args) => reply(patient("flow_continue", core.continue_shot(args))),
+  (args) => spend("flow_continue", args, (a) => core.continue_shot(a)),
 );
 
 server.registerTool(
@@ -368,3 +389,18 @@ server.registerTool(
 );
 
 await server.connect(new StdioServerTransport());
+
+// The app that started this process has gone (closed, or restarted with newer code). An owner that stayed on would keep the
+// Flow tab for good and serve old code to every new process, so it takes no more work, finishes what is under way, and ends.
+let ending = false;
+async function end(): Promise<void> {
+  if (ending) return;
+  ending = true;
+  await Promise.allSettled([closeServer(), local.drain(), ...working]);
+  process.exit(0);
+}
+process.stdin.on("end", end);
+process.stdin.on("close", end);
+// Answers to a client that is gone have nowhere to go; that must not stop a job half way.
+process.stdout.on("error", () => {});
+process.stderr.on("error", () => {});

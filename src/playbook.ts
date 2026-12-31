@@ -3,12 +3,13 @@ export const PLAYBOOK = {
   workflow: [
     "Call flow_status first. If it returns a hint, relay it to the user and stop.",
     "Plan the whole piece as scenes of one shot each, then send them in ONE flow_generate call so file numbering and chaining work.",
-    "Tell the user the expected credit total before queueing anything that costs credits.",
+    "Tell the user the expected credit total before queueing anything that costs credits. The same call with dry_run: true reads Flow's own price without generating; then set max_total_credits to what the user agreed to.",
     "Call flow_wait repeatedly until finished is true; scenes run one at a time with 25-70 s pauses.",
     "To put the spoken words on screen: FIRST call flow_transcribe on the film (with `language`), show the user the words, flag anything that looks misheard (names especially, and words run together), propose the fixes, and wait for the user to confirm or correct them. Only then call flow_captions once, passing the agreed words as `text` (style bold for short-form, clean for subtitles).",
     "If an image batch finishes with \"still failed: scene ...\" in its note, call flow_retry with its job id: only those images are made again, under their own scene numbers.",
     "A job with charged 'maybe' may have been paid for: call flow_reconcile with its id before anything else, and never make it again without the user's OK. Pass an idempotency_key with every paid call, so repeating it after a timeout cannot buy it twice.",
     "An error with code BUSY means something else (running_tool) is using the Flow tab: wait, then call again. A `stopped` text means Flow warned about the account: relay it to the user and stop.",
+    "An answer that never came, a timeout or code OUTCOME_UNKNOWN proves nothing: the clip may exist and be paid for. next_action says what to do (reconcile, check_status, fix_input, reauth, retry); only retry means it is safe to call again. If tools keep failing, call flow_doctor.",
     "No call blocks for more than about 45 s. A reply with still_working and a task_id means Flow is still busy with it: pass the task_id to flow_wait, and never repeat the call.",
   ],
   models: {

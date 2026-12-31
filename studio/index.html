@@ -1200,7 +1200,7 @@ function renderStatus(st) {
       ${/queued|paused|interrupted/.test(j.status) ? `<button class="btn small ghost" data-cancel="${j.id}">${j.status === "interrupted" ? "Close" : "Cancel"}</button>` : ""}${/failed|interrupted/.test(j.status) && j.charged === "maybe" ? `<button class="btn small" data-find="${j.id}">Find it</button>` : ""}${/failed|cancelled|paused|interrupted/.test(j.status) ? `<button class="btn small" data-retry="${j.id}">${j.status === "paused" ? "Start" : "Retry"}</button>` : ""}${j.status === "done" && j.failed_scenes?.length ? `<button class="btn small" data-retry="${j.id}">Retry ${j.failed_scenes.length} failed image${j.failed_scenes.length > 1 ? "s" : ""}</button>` : ""}</div>
       ${j.status === "running" ? `<div class="meter"><i style="width:${parseInt(j.progress) || 4}%"></i></div>` : ""}
       <p>${esc(j.prompt)}</p>${j.note ? `<p style="color:var(--warn)">${esc(j.note)}</p>` : ""}${j.error ? `<p class="err">${esc(j.error)}</p>` : ""}
-      ${j.files.map((p) => (/\.(mp4|webm|mov)$/i.test(p) ? `<video controls playsinline preload="metadata" src="${media(p)}"></video>` : /\.(m4a|mp3|wav)$/i.test(p) ? `<audio controls src="${media(p)}"></audio>` : `<img class="out" src="${media(p)}">`)).join("")}</div>`).join("") || `<p class="empty">Nothing queued yet.</p>`;
+      ${j.files.map((p) => (/\.(mp4|webm|mov)$/i.test(p) ? `<video controls playsinline preload="metadata" src="${media(p)}"></video>` : /\.(m4a|mp3|wav)$/i.test(p) ? `<audio controls src="${media(p)}"></audio>` : `<img class="out" src="${media(p)}">`)).join("")}</div>`).join("") + (st.jobs_omitted ? `<p class="empty">${st.jobs_omitted} older finished job${st.jobs_omitted > 1 ? "s" : ""} not shown; the files are in the gallery.</p>` : "") || `<p class="empty">Nothing queued yet.</p>`;
   }
   estimate();
   return active;
@@ -1209,7 +1209,7 @@ let timer, wasActive = false;
 async function poll(detailed = false) {
   clearTimeout(timer);
   try {
-    const active = renderStatus(await api("status", { detailed }));
+    const active = renderStatus(await api("status", detailed ? {} : { detailed: false }));
     if (wasActive && !active) { wasActive = false; loadGallery(slateFolder()); return poll(true); }
     wasActive = active; timer = setTimeout(poll, active ? 3000 : 20000);
   } catch { $("#status").innerHTML = `<span class="pill"><i class="tally down"></i>Server offline</span>`; timer = setTimeout(poll, 5000); }

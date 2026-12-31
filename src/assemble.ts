@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 import { renderEndCard } from "./captions.js";
@@ -366,11 +366,20 @@ function musicCurve(points?: { at: number; volume: number }[]): string {
 
 // Joins the scene clips into one film, keeping their own sound and laying music / voiceover on top.
 export async function assemble(o: AssembleOptions): Promise<{ output: string; clips: string[]; duration: number; held_last_frame: number; loudness?: number }> {
-  const out = join(o.dir, o.output_name.replace(/[^\w.-]+/g, "_").replace(/(\.mp4)?$/, ".mp4"));
+  const out = resolve(o.dir, o.output_name.replace(/[^\w.-]+/g, "_").replace(/(\.mp4)?$/, ".mp4"));
   const part = partOf(out);
   const inputs = [...(o.clips ?? []), o.music, o.voiceover, ...(o.inserts ?? []).map((x) => x.clip)];
   if (inputs.some((f) => f && samePath(f, part))) throw new Error(`"${basename(part)}" is where this film is rendered, so it cannot be one of its inputs. Rename it first.`);
-  return renderThenCommit(out, (output) => render(o, out, output));
+  // Absolute, because the watermark filter needs ffmpeg to run in the mask's own folder.
+  const abs = {
+    ...o,
+    dir: resolve(o.dir),
+    clips: o.clips?.map((c) => resolve(c)),
+    music: o.music && resolve(o.music),
+    voiceover: o.voiceover && resolve(o.voiceover),
+    inserts: o.inserts?.map((x) => ({ ...x, clip: resolve(x.clip) })),
+  };
+  return renderThenCommit(out, (output) => render(abs, out, output));
 }
 
 // Renders the film into `output`; `out` is its final name.
@@ -535,7 +544,8 @@ async function render(o: AssembleOptions, out: string, output: string): ReturnTy
     markBox = await watermarkMask(samples, width, height, mask, o.watermark_margin ?? 0);
     if (markBox) {
       filters.push(`${infos.map((_, i) => `${vOut[i]}${aOut[i]}`).join("")}concat=n=${clips.length}:v=1:a=1[vraw][clipaudio]`);
-      filters.push(`[vraw]removelogo=filename=${mask.replace(/[\\:']/g, "\\$&")}[v]`);
+      // By its bare name, with ffmpeg run in its folder: the colon of "C:" cannot be escaped reliably inside a filter graph.
+      filters.push(`[vraw]removelogo=filename=${basename(mask)}[v]`);
       watermarkNote = "watermark painted out";
     } else {
       filters.push(`${infos.map((_, i) => `${vOut[i]}${aOut[i]}`).join("")}concat=n=${clips.length}:v=1:a=1[v][clipaudio]`);
@@ -583,7 +593,7 @@ async function render(o: AssembleOptions, out: string, output: string): ReturnTy
     output,
   );
   try {
-    await run(FFMPEG, args, { maxBuffer: 32 * 1024 * 1024 });
+    await run(FFMPEG, args, { maxBuffer: 32 * 1024 * 1024, ...(markDir ? { cwd: markDir } : {}) });
   } catch (err) {
     const e = err as NodeJS.ErrnoException & { stderr?: string };
     throw new Error(e.code === "ENOENT" ? `ffmpeg is not installed (${FFMPEG_HINT}).` : `ffmpeg failed: ${(e.stderr ?? String(e)).slice(-600)}`);
@@ -606,11 +616,11 @@ async function render(o: AssembleOptions, out: string, output: string): ReturnTy
         }
         const file = join(dir, `ghost-${n}.pgm`);
         writeFileSync(file, Buffer.concat([Buffer.from(`P5\n${width} ${height}\n255\n`), mask]));
-        return `removelogo=filename=${file.replace(/[\\:']/g, "\\$&")}:enable='between(t,${g.at.toFixed(2)},${g.to.toFixed(2)})'`;
+        return `removelogo=filename=${basename(file)}:enable='between(t,${g.at.toFixed(2)},${g.to.toFixed(2)})'`;
       });
       const fixed = output.replace(/\.mp4$/, "") + "-ghosts.mp4";
       try {
-        await run(FFMPEG, ["-y", "-v", "error", "-i", output, "-vf", steps.join(","), "-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", fixed], { maxBuffer: 32 * 1024 * 1024 });
+        await run(FFMPEG, ["-y", "-v", "error", "-i", output, "-vf", steps.join(","), "-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", fixed], { maxBuffer: 32 * 1024 * 1024, cwd: dir });
         moveFile(fixed, output);
       } finally {
         rmSync(fixed, { force: true });

@@ -712,6 +712,7 @@ async function pressStart(
   o: { wanted: ComposerValues; read: () => Promise<ComposerValues>; quote?: number; keepIds?: boolean },
 ): Promise<void> {
   endSubmission();
+  if (job.params.dry_run) throw new Error("This is a dry run, so Start generation was not pressed.");
   const start = page.getByRole("button", { name: "Start generation" });
   await verifyComposer(job, o.wanted, o.read);
   if (!(await start.isEnabled())) throw new Error("Flow's Start generation button is disabled; the prompt or inputs were not accepted.");
@@ -1751,7 +1752,7 @@ export async function runGeneration(job: Job, s: SceneParams = { ...job.params }
   const direct = await isAgentFirst(page);
   if (!direct) await setAgentMode(page, false);
   const clear = page.getByRole("button", { name: "Clear prompt" });
-  if (await clear.isVisible().catch(() => false)) await clear.click();
+  if (!s.dry_run && (await clear.isVisible().catch(() => false))) await clear.click();
 
   // Flow's composer offers Frames OR Ingredients, never both: a clip with first/last frames cannot also carry
   // reference images. The frames already pin the look, so the references are dropped and the job says so.
@@ -1768,12 +1769,29 @@ export async function runGeneration(job: Job, s: SceneParams = { ...job.params }
   if (direct) {
     await useCommand(page, null);
     const files: [string | undefined, string][] = [[s.first_frame, "start"], [s.last_frame, "end"], ...(s.reference_images ?? []).map((r, i): [string, string] => [r, `ref${i + 1}`])];
-    for (const [file, label] of files) if (file) uploaded.set(label, await uploadAsset(page, job, file, label));
+    for (const [file, label] of files) if (file && !s.dry_run) uploaded.set(label, await uploadAsset(page, job, file, label));
     await useCommand(page, s.type === "image" ? "image" : framesMode ? "animate" : "video");
   }
 
   const quote = await applySettings(page, s, direct);
   job.credits = job.quoted_credits = quote;
+  const settings: ComposerValues = {
+    model: s.type === "image" && LEGACY_IMAGE_MODEL.test(s.model ?? "") ? undefined : s.model,
+    aspect_ratio: s.aspect_ratio,
+    resolution: s.type === "video" ? s.resolution : undefined,
+    duration: s.type === "video" ? s.duration : undefined,
+    count: s.variants ?? 1,
+    credits: quote,
+  };
+  if (s.dry_run) {
+    // The price depends on the settings alone, so nothing is uploaded, attached or typed.
+    try {
+      await verifyComposer(job, settings, async () => (job.settings = { ...(await readSettings(page)) }));
+    } finally {
+      if (direct) await useCommand(page, null);
+    }
+    return [];
+  }
   if (quote > s.max_credits) {
     throw new Error(
       `Flow quotes ${quote} credits for this scene, above max_credits=${s.max_credits}. Nothing was generated. Raise max_credits or pick a cheaper model/duration/variants.`,
@@ -1800,12 +1818,7 @@ export async function runGeneration(job: Job, s: SceneParams = { ...job.params }
     quote,
     keepIds: true,
     wanted: {
-      model: s.type === "image" && LEGACY_IMAGE_MODEL.test(s.model ?? "") ? undefined : s.model,
-      aspect_ratio: s.aspect_ratio,
-      resolution: s.type === "video" ? s.resolution : undefined,
-      duration: s.type === "video" ? s.duration : undefined,
-      count: s.variants ?? 1,
-      credits: quote,
+      ...settings,
       references: s.reference_images?.length || undefined,
       prompt: s.prompt,
     },
@@ -2394,7 +2407,11 @@ export async function runEdit(job: Job): Promise<string[]> {
   // New tiles always appear at the top, so the "before" snapshot is taken there, ahead of the search: scrolling
   // back to the top after the scan would unmount the tile we are about to click (the grid is virtualised).
   const before = await mediaIds(page);
-  const { tile } = await findSourceVideo(page, job, title);
+  const { found, tile } = await findSourceVideo(page, job, title);
+  if (s.dry_run) {
+    job.settings = { source: found.name, credits_remaining: balance };
+    return [];
+  }
   await tile.scrollIntoViewIfNeeded();
   await tile.click();
   await page.waitForURL(/\/edit\//, { timeout: 20_000 });
@@ -2529,6 +2546,11 @@ export async function runExtend(job: Job): Promise<string[]> {
     throw new Error(`Could not read the credit cost from Flow ("${quote}"). Nothing was generated.`);
   }
   job.credits = job.quoted_credits = cost;
+  if (s.dry_run) {
+    await leave();
+    job.settings = { source: found.name, current_seconds: before && before[0] * 60 + before[1], added_seconds: seconds };
+    return [];
+  }
   if (cost > s.max_credits) {
     await leave();
     throw new Error(`Flow quotes ${quote} for this extension, above max_credits=${s.max_credits}. Nothing was generated. Raise max_credits or extend by fewer seconds.`);
@@ -2969,6 +2991,11 @@ export async function runContinue(job: Job): Promise<string[]> {
 
   await ensureProjectGrid(page);
   const { found: source, tile } = await findSourceVideo(page, job, s.continue_from!);
+  // Before the last frame is saved: that already puts a new image in the project.
+  if (s.dry_run) {
+    job.settings = { source: source.name, credits_remaining: balance };
+    return [];
+  }
 
   try {
     // 1. Open the clip and park the playhead on its final frame, then let Flow save that frame as an image.
