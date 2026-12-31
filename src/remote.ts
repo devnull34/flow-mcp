@@ -57,9 +57,21 @@ async function call(method: string, args: unknown): Promise<unknown> {
   return data;
 }
 
+// The owner process can be a release behind, and older ones drop fields they do not know: a spending cap would vanish
+// without a word. So a call that sets one is only handed to an owner that says it keeps it.
+async function generate(a: unknown): Promise<unknown> {
+  if ((a as { max_total_credits?: number }).max_total_credits !== undefined) {
+    const health = (await fetch(`http://127.0.0.1:${PORT}/api/health`).then((r) => r.json())) as { features?: string[] };
+    if (!health.features?.includes("max_total_credits")) {
+      throw new Error("The flow-mcp process that owns the Flow tab runs an older version without max_total_credits. Nothing was queued. Restart the app that started it, or leave max_total_credits out.");
+    }
+  }
+  return call("generate", stageFiles(a));
+}
+
 export class RemoteCore implements Core {
   status = (a: unknown) => call("status", a);
-  generate = (a: unknown) => call("generate", stageFiles(a));
+  generate = generate;
   cancel = (a: unknown) => call("cancel", a);
   retry = (a: unknown) => call("retry", a);
   assets = (a: unknown) => call("assets", a);

@@ -29,8 +29,9 @@ New here? [GETTING-STARTED.md](GETTING-STARTED.md) takes you from nothing to you
 | **A Google AI Studio key** *(optional, free)* | Only for the Google narration voices. See below |
 | **whisper.cpp** *(optional, free)* | Only for captions: it hears the words, on your computer. Mac: `brew install whisper-cpp` · Windows: `whisper-cli.exe` from [the whisper.cpp releases](https://github.com/ggml-org/whisper.cpp/releases), on your PATH. The speech model it needs downloads by itself the first time you caption a video: 148 MB for English, 574 MB for any other language |
 
-A display must stay awake: the Chrome window is really being driven, so the machine cannot be
-headless or asleep mid-run.
+The Chrome window is visible by default and is really being driven, so the machine must stay awake mid-run. Set
+`FLOW_MCP_HEADLESS=1` to run Chrome without a window; `npm run login` always opens a visible one, closing a
+windowless Chrome first.
 
 ---
 
@@ -190,10 +191,10 @@ agree on what is running. That API listens on 127.0.0.1 only and needs a per-run
 | Tool | Purpose |
 |---|---|
 | `flow_status` | Session state (signed in, project open, plan, credits left), queue, pacing, prompt playbook |
-| `flow_generate` | Queue scenes: prompt, image or video, model, aspect, duration, resolution, variants, first/last frame, reference images, `max_credits` cap |
+| `flow_generate` | Queue scenes: prompt, image or video, model, aspect, duration, resolution, variants, first/last frame, reference images, `max_credits` cap per scene, `max_total_credits` cap for the call |
 | `flow_wait` | Wait for jobs, or for the task id of a slow call; returns file paths and results. Answers within about 40 s, so call again until `finished` is true |
 | `flow_cancel` | Cancel a job that has not started |
-| `flow_retry` | Re-queue failed jobs with the same settings and file names (a failed tile is first retried inside Flow with its own free Retry button: `retries`, default 1) |
+| `flow_retry` | Re-queue failed jobs with the same settings and file names (a failed tile is first retried inside Flow with its own free Retry button: `retries`, default 1). A job that was already submitted may have been charged, so it is skipped or refused until you have checked `flow_assets` and pass `force: true` |
 | `flow_assets` | List images and videos already in the Flow project (usable as `asset:<title>`) |
 | `flow_download` | Download existing project media without regenerating. Free, including the 1080p / 2K upscale. A scene comes down as one stitched film. `collection` brings a whole Flow collection down as one ZIP of originals |
 | `flow_trash` | Move an image, video or scene in the Flow project to Flow's Trash, where it can be restored. Exact title only; refuses if two items share it; never deletes permanently |
@@ -241,6 +242,7 @@ key → Save key**. It's checked with Google before it's saved, and stored only 
   invisible reCAPTCHA; this drives the real interface at human pace and does nothing to evade it.
 - Before each generation the server reads Flow's own credit quote and skips the scene if it exceeds
   `max_credits` (default 25). A `max_credits` given once for the whole call applies to every scene that sets none.
+  `max_total_credits` caps the call as a whole. Misspelled options are refused, never ignored.
 - Both Flow layouts work: the classic one (a Flow Agent switch in the prompt box) and Google's new Flow Agent layout
   (early access for AI Ultra since December 2026: no switch, `/image`, `/video` and `/animate` commands instead). The
   server looks at the page before each step and takes the matching route, so there is nothing to set.
@@ -249,7 +251,7 @@ key → Save key**. It's checked with Google before it's saved, and stored only 
   language setting is never changed, and prompts can be written in any language.
 - Environment variables: `GEMINI_API_KEY`, `FLOW_MCP_PORT` (8787), `FLOW_MCP_OUTPUT`,
   `FLOW_MCP_HOME`, `FLOW_MCP_CDP_PORT` (9333), `FLOW_MCP_CHROME`, `FLOW_MCP_PAUSE_MIN_S`,
-  `FLOW_MCP_PAUSE_MAX_S`, `FLOW_MCP_REMOTE_CHROME`, `FLOW_MCP_REMOTE_DOWNLOADS`.
+  `FLOW_MCP_PAUSE_MAX_S`, `FLOW_MCP_HEADLESS` (1 = no window), `FLOW_MCP_REMOTE_CHROME`, `FLOW_MCP_REMOTE_DOWNLOADS`.
 - Chrome on another computer (its CDP port tunnelled to this one): finished downloads are copied back over the same
   connection. This is detected when the two computers run different systems; set `FLOW_MCP_REMOTE_CHROME=1` when they
   run the same one. `FLOW_MCP_REMOTE_DOWNLOADS` is the folder used on that computer (`/tmp/flow-mcp-downloads`).

@@ -55,16 +55,39 @@ export function chromeExecutable(): string {
   return chromePath;
 }
 
+// Visible unless FLOW_MCP_HEADLESS=1. FLOW_MCP_HEADED=1 (what `npm run login` sets) wins over it.
+export const wantsHeadless = (env: NodeJS.ProcessEnv = process.env): boolean => env.FLOW_MCP_HEADLESS === "1" && env.FLOW_MCP_HEADED !== "1";
+export const isHeadlessUserAgent = (userAgent: string): boolean => /HeadlessChrome/i.test(userAgent);
+
+// The user agent of a windowless Chrome already on the CDP port, or undefined when there is none.
+export async function runningHeadless(): Promise<string | undefined> {
+  if (!(await cdpUp())) return undefined;
+  const ua = await chromeUserAgent();
+  return isHeadlessUserAgent(ua) ? ua : undefined;
+}
+
+// Asks the running Chrome to quit through DevTools, so its profile is saved, and waits until it is gone.
+export async function closeChrome(): Promise<void> {
+  const b = await chromium.connectOverCDP(CDP_URL);
+  const session = await b.newBrowserCDPSession();
+  await session.send("Browser.close").catch(() => {}); // the connection drops with the browser
+  browser = null;
+  for (let i = 0; i < 30; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    if (!(await cdpUp())) return void (await new Promise((r) => setTimeout(r, 1000))); // let go of the profile lock
+  }
+  throw new Error(`The windowless Chrome on port ${CDP_PORT} did not close. Quit it, then run this again.`);
+}
+
 async function launchChrome(): Promise<void> {
   const chromePath = chromeExecutable();
   mkdirSync(PROFILE_DIR, { recursive: true });
-  const headed = process.env.FLOW_MCP_HEADED === "1" || process.env.FLOW_MCP_HEADLESS === "0";
   const args = [
     `--user-data-dir=${PROFILE_DIR}`,
     `--remote-debugging-port=${CDP_PORT}`,
     "--no-first-run",
     "--no-default-browser-check",
-    ...(headed ? [] : ["--headless=new", "--window-size=1280,900"]),
+    ...(wantsHeadless() ? ["--headless=new", "--window-size=1280,900"] : []),
     inEnglish(FLOW_URL),
   ];
   const child = spawn(chromePath, args, { detached: true, stdio: "ignore" });

@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { LocalCore, shapes, type Core } from "./core.js";
+import { LocalCore, shapes, strictInputs, type Core } from "./core.js";
 import { PLAYBOOK } from "./playbook.js";
 import { RemoteCore } from "./remote.js";
 import { PORT, startServer } from "./server.js";
@@ -101,8 +101,8 @@ server.registerTool(
   {
     title: "Queue Flow generations",
     description:
-      "Queue one clip or image per scene in the open Flow project. Runs one at a time with human-like pauses and spends the user's Google AI credits (per video, at 720p: Omni 1.2 Flash 3 a second up to 10 s and 6 a second after, so 30 for 10 s and 60 for 15 s; at 360p a third of that; Veo 3.1 Lite 5-10 for 8 s depending on the plan; images 0). Each scene is checked against max_credits using Flow's own quote before anything is spent. Returns job ids immediately; use flow_wait for results.",
-    inputSchema: shapes.generate,
+      "Queue one clip or image per scene in the open Flow project. Runs one at a time with human-like pauses and spends the user's Google AI credits (per video, at 720p: Omni 1.2 Flash 3 a second up to 10 s and 6 a second after, so 30 for 10 s and 60 for 15 s; at 360p a third of that; Veo 3.1 Lite 5-10 for 8 s depending on the plan; images 0). Each scene is checked against max_credits using Flow's own quote before anything is spent; max_total_credits caps the whole call. Returns job ids immediately; use flow_wait for results.",
+    inputSchema: strictInputs.generate,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
   (args) => reply(core.generate(args)),
@@ -135,8 +135,8 @@ server.registerTool(
   "flow_retry",
   {
     title: "Retry failed Flow jobs",
-    description: "Put failed jobs back in the queue with the same settings and file names (default: all failed jobs). Scenes already retry once on their own when Flow reports a failure. An image batch that finished with some images still failed (its job lists failed_scenes) is not run again whole: only those images are made again, saved under their own scene numbers.",
-    inputSchema: shapes.retry,
+    description: "Put failed jobs back in the queue with the same settings and file names (default: all failed jobs that are safe to run again). A job that was already submitted (charged is 'maybe' or 'yes') is refused, because it may have been paid for and finished in Flow: check flow_assets and fetch it with flow_download first, and pass force: true only after that. Returns retried and skipped (with the reason). Scenes already retry once on their own when Flow reports a failure. An image batch that finished with some images still failed (its job lists failed_scenes) is not run again whole: only those images are made again, saved under their own scene numbers.",
+    inputSchema: strictInputs.retry,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
   (args) => reply(core.retry(args)),
@@ -171,7 +171,7 @@ server.registerTool(
     title: "Fast image batch via Flow's agent",
     description:
       "Hand up to 20 image scenes to Flow's own Agent mode, which renders them all in parallel (minutes for a whole batch instead of one paced job per scene) and enriches each prompt itself. Images only, 0 credits. Pass `references` (characters, places, objects, each with a short name) to attach them once in the agent's composer, the way its + button does, and `scene_references` to say which scenes use which, so a whole story stays on-model. Scenes the agent drops are asked for again, then made one by one with their references. The finished images are moved into one Flow collection (<folder>-<job id>) and downloaded as ONE ZIP of originals, not one by one; if that download stops, the job fails without making anything again and flow_download with `collection` fetches them. Less exact than flow_generate: the agent picks the wording, no techniques, and each image is matched back to its scene by its stored prompt. Returns a job id; use flow_wait.",
-    inputSchema: shapes.agent,
+    inputSchema: strictInputs.agent,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
   (args) => reply(core.agent(args)),
@@ -183,7 +183,7 @@ server.registerTool(
     title: "Edit an existing video",
     description:
       "Video-to-video edit of a clip already in the Flow project (relight, change weather/background, remove or restyle objects) using Flow's edit view. Queued like a generation; use flow_wait for the file. Spends credits without a prior quote (about 20 for a 4 s clip), so ask the user before calling.",
-    inputSchema: shapes.edit,
+    inputSchema: strictInputs.edit,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
   (args) => reply(core.edit(args)),
@@ -195,7 +195,7 @@ server.registerTool(
     title: "Extend a video",
     description:
       "Lengthen a clip already in the Flow project with Flow's own Extend: it continues the shot seamlessly from the clip's end, 3 to 10 s at a time, into the SAME clip, so extend it again for a longer continuous shot. The finished, longer clip is downloaded. Flow quotes the price first and max_credits is enforced (1 credit a second on a 360p clip, 3 on a 720p one). Google offers Extend only with a paid Google AI plan. Spends credits, so ask the user before calling. Queued; use flow_wait for the file.",
-    inputSchema: shapes.extend,
+    inputSchema: strictInputs.extend,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
   (args) => reply(core.extend(args)),
@@ -207,7 +207,7 @@ server.registerTool(
     title: "Continue a clip, keeping a character attached",
     description:
       "Start a new clip from the last frame of one already in the project, for a continuous take across a cut. It saves the source clip's real final frame, animates it through Flow's agent mode, and downloads the result. mode 'exact' (default) gives an invisible join - the clip opens on the actual last frame - but attached characters are ignored, so the likeness must come from that frame; mode 'likeness' keeps a character or your avatar locked at the cost of an only-approximate opening frame. Flow cannot do both at once. Agent mode shows no credit quote beforehand, so ask the user before calling. Queued like a generation; use flow_wait for the file.",
-    inputSchema: shapes.continue_shot,
+    inputSchema: strictInputs.continue_shot,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
   (args) => reply(patient("flow_continue", core.continue_shot(args))),

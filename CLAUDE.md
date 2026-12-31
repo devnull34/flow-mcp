@@ -907,3 +907,15 @@ The preview tool could not read the project while it lived in ~/Desktop; check t
 - Google TTS 429s come in two kinds: per-minute (several takes at once; Google names a PerMinute quota and a retryDelay)
   and daily. speakWithGemini waits out the per-minute one (up to 3 times) and only the daily one falls back to Kokoro;
   before, four parallel takes put two lines in the wrong voice with a note blaming the daily limit.
+- CHARGE SAFETY (2026-12-31, phase 1 of the upgrade; unit-tested only, not yet run against live Flow): every Start
+  generation click goes through markSubmitted(job, quote) in queue.ts FIRST. A failure after it is charged "maybe" /
+  next_action "reconcile", and flow_retry refuses it without force: true (bulk retry skips it, whatever force says). Only
+  Flow's own "You have not been charged" on every new failed tile clears it (saysNotCharged -> markNotCharged). That goes
+  for free images too: a timed-out one may be sitting finished in the grid. Any new driver that presses Start must call
+  markSubmitted before the click. Read credit text only with parseCredits (null = stop), never /\d+/.
+- max_total_credits: one CreditBudget per flow_generate call, shared by its jobs through params.budget. A client asks the
+  owner's /api/health for "max_total_credits" in `features` first, because an older owner would drop the cap silently.
+- Paid tools validate with strictInputs (z.strictObject) in index.ts AND server.ts: a new option on them must be added to
+  `shapes` or the call is refused.
+- Chrome is visible by default since 2026-12-31; FLOW_MCP_HEADLESS=1 hides it. `npm run login` closes a windowless local
+  Chrome through CDP and opens a visible one.

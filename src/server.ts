@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { CACHE_DIR as CAPTIONS_DIR } from "./captions.js";
 import { HOME_DIR } from "./chrome.js";
-import { OUTPUT_ROOT, shapes, type Core } from "./core.js";
+import { OUTPUT_ROOT, shapes, strictInputs, type Core } from "./core.js";
 
 export const PORT = Number(process.env.FLOW_MCP_PORT ?? 8787);
 export const TOKEN_FILE = join(HOME_DIR, "token");
@@ -43,19 +43,33 @@ function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
 
 const inside = (file: string, dir: string) => resolve(file).startsWith(resolve(dir) + sep);
 
-function sendMedia(req: IncomingMessage, res: ServerResponse, file: string) {
-  if (!(inside(file, OUTPUT_ROOT) || inside(file, UPLOAD_DIR) || inside(file, CAPTIONS_DIR)) || !existsSync(file)) return json(res, 404, { error: "Not found." });
+// The byte range a Range header asks for: undefined = send the whole file (no header, another unit, several ranges),
+// null = it cannot be satisfied (416).
+export function parseRange(header: string | undefined, size: number): { start: number; end: number } | null | undefined {
+  if (!header?.startsWith("bytes=") || header.includes(",")) return undefined;
+  const [, from, to] = header.match(/^bytes=(\d*)-(\d*)$/) ?? [];
+  if (!from && !to) return null;
+  // "bytes=-N" is the LAST N bytes.
+  const start = from ? Number(from) : Math.max(0, size - Number(to));
+  const end = from && to ? Math.min(Number(to), size - 1) : size - 1;
+  return start > end ? null : { start, end };
+}
+
+export function sendMedia(req: IncomingMessage, res: ServerResponse, file: string) {
+  if (!(inside(file, OUTPUT_ROOT) || inside(file, UPLOAD_DIR) || inside(file, CAPTIONS_DIR)) || !existsSync(file) || !statSync(file).isFile()) return json(res, 404, { error: "Not found." });
   const { size } = statSync(file);
   const type = MIME[extname(file).toLowerCase()] ?? "application/octet-stream";
-  const range = req.headers.range?.match(/bytes=(\d*)-(\d*)/);
+  const range = parseRange(req.headers.range, size);
+  if (range === null) return void res.writeHead(416, { "content-range": `bytes */${size}`, "content-length": 0 }).end();
+  // A file that vanishes or is locked mid-read must end this response, not the whole process.
+  const send = (opts?: { start: number; end: number }) => createReadStream(file, opts).on("error", () => res.destroy()).pipe(res);
   if (range) {
-    const start = range[1] ? Number(range[1]) : 0;
-    const end = range[2] ? Math.min(Number(range[2]), size - 1) : size - 1;
+    const { start, end } = range;
     res.writeHead(206, { "content-type": type, "accept-ranges": "bytes", "content-range": `bytes ${start}-${end}/${size}`, "content-length": end - start + 1 });
-    return createReadStream(file, { start, end }).pipe(res);
+    return send(range);
   }
   res.writeHead(200, { "content-type": type, "accept-ranges": "bytes", "content-length": size });
-  createReadStream(file).pipe(res);
+  send();
 }
 
 export type ServerRole = "owner" | "client" | "none";
@@ -73,7 +87,7 @@ export async function startServer(core: Core): Promise<ServerRole> {
       if (!allowedHosts.has(req.headers.host ?? "")) return json(res, 403, { error: "Bad host." });
       const url = new URL(req.url ?? "/", `http://${req.headers.host}`);
 
-      if (req.method === "GET" && url.pathname === "/api/health") return json(res, 200, { name: "flow-mcp" });
+      if (req.method === "GET" && url.pathname === "/api/health") return json(res, 200, { name: "flow-mcp", features: ["max_total_credits"] });
       if (url.pathname === "/favicon.ico") return void res.writeHead(204).end();
       if (req.method === "GET" && url.pathname === "/") {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
@@ -96,11 +110,13 @@ export async function startServer(core: Core): Promise<ServerRole> {
       if (req.method === "POST" && method && typeof core[method] === "function") {
         const raw = (await readBody(req, 1024 * 1024)).toString() || "{}";
         const shape = (shapes as Record<string, z.ZodRawShape>)[method];
-        const args = shape ? z.object(shape).parse(JSON.parse(raw)) : undefined;
+        const schema = (strictInputs as Record<string, z.ZodType>)[method] ?? (shape && z.object(shape));
+        const args = schema?.parse(JSON.parse(raw));
         return json(res, 200, await (core[method] as (a: unknown) => Promise<unknown>)(args));
       }
       json(res, 404, { error: "Not found." });
     } catch (err) {
+      if (res.headersSent) return void res.destroy();
       const message = err instanceof z.ZodError ? err.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") : err instanceof Error ? err.message : String(err);
       json(res, 400, { error: message });
     }

@@ -4,7 +4,7 @@ import { basename, extname, join } from "node:path";
 import type { Locator, Page } from "playwright-core";
 import { HOME_DIR, chromeUserAgent, getFlowPage, inEnglish } from "./chrome.js";
 import { fetchRemoteDownload, isRemoteChrome, remoteDownloadsNow, watchRemoteDownloads } from "./remote-download.js";
-import type { Job } from "./queue.js";
+import { markNotCharged, markSubmitted, parseCredits, type Job } from "./queue.js";
 import { extractZip } from "./platform.js";
 
 export interface FlowState {
@@ -20,6 +20,8 @@ export interface FlowState {
 const IMAGE_TIMEOUT_MS = 3 * 60_000;
 const VIDEO_TIMEOUT_MS = 12 * 60_000;
 const FAILURE_TEXT = /failed|couldn.t|unable/i;
+
+export { CreditBudget, parseCredits } from "./queue.js";
 
 const pause = (page: Page, ms: number) => page.waitForTimeout(ms);
 
@@ -203,12 +205,17 @@ async function readCredits(page: Page): Promise<number | undefined> {
   const link = page.getByRole("link", { name: /Google Flow credits/ });
   try {
     await link.waitFor({ state: "visible", timeout: 5000 });
-    const n = Number((await link.innerText()).replace(/[^\d]/g, ""));
-    return Number.isNaN(n) ? undefined : n;
+    return parseCredits(await link.innerText()) ?? undefined;
   } finally {
     await dismissOverlays(page);
     await pause(page, 300);
   }
+}
+
+// Edits and agent runs show no quote, so their cost is the drop in the balance. An unreadable balance, or one that went
+// up meanwhile (the daily credits arriving), says nothing about the cost.
+function recordSpent(job: Job, before: number | undefined, after: number | undefined): void {
+  if (before !== undefined && after !== undefined && after <= before) job.credits = job.spent_credits = before - after;
 }
 
 const settingsTrigger = (page: Page) => page.getByRole("button", { name: "Settings trigger" });
@@ -275,6 +282,19 @@ export async function newErrorTiles(page: Page, known: Iterable<string>, baselin
     }
     return errors;
   }, [[...known], TILE_ID_JS, ERROR_TILE] as [string[], string, string]).then((n) => Math.max(0, n - baseline));
+}
+
+// Whether the newest `count` failed tiles all carry Flow's own "You have not been charged for this generation."
+async function saysNotCharged(page: Page, count: number): Promise<boolean> {
+  return page
+    .evaluate(
+      ([sel, n]: [string, number]) => {
+        const failed = [...document.querySelectorAll("flow-grid-tile-container")].filter((t) => t.querySelector(sel)).slice(0, n);
+        return failed.length === n && failed.every((t) => /not been charged/i.test(t.textContent ?? ""));
+      },
+      [ERROR_TILE, count] as [string, number],
+    )
+    .catch(() => false);
 }
 
 // Flow says WHY on the tile (".error-message-text"): a busy server, or a policy refusal such as "This prompt might
@@ -410,6 +430,39 @@ export async function retryNewErrorTiles(
 
 type MediaKind = "image" | "video";
 
+export interface GridTile {
+  id?: string;
+  kind: string;
+  label: string;
+  busy: boolean;
+  failed: boolean;
+}
+
+// Picks the new, finished tiles out of the grid. A video at rest is only known by its title, and Flow reuses titles, so
+// "was this title there before" hid a new clip behind an older one of the same name (and the job timed out on a clip that
+// was paid for). Titles are therefore counted: one more than before means the topmost one is new. Two new tiles with one
+// title come back as that title twice.
+export function pickFresh(tiles: GridTile[], before: string[], kind?: MediaKind): string[] {
+  const count = (ids: (string | undefined)[]) => {
+    const n = new Map<string, number>();
+    for (const id of ids) if (id) n.set(id, (n.get(id) ?? 0) + 1);
+    return n;
+  };
+  const had = count(before);
+  const now = count(tiles.map((t) => t.id));
+  const nth = new Map<string, number>();
+  const fresh: string[] = [];
+  for (const t of tiles) {
+    if (!t.id) continue;
+    const seen = nth.get(t.id) ?? 0;
+    nth.set(t.id, seen + 1);
+    // Newest first, so of N extra tiles with one title it is the first N that are new.
+    const isNew = t.id.startsWith("title:") ? seen < now.get(t.id)! - (had.get(t.id) ?? 0) : !had.has(t.id) && !seen;
+    if (isNew && !t.label.startsWith("fm-") && !t.busy && !t.failed && (!kind || t.kind === kind)) fresh.push(t.id);
+  }
+  return fresh;
+}
+
 // New tiles that can be the result we are waiting for. Three things looked "new" here without being it (2026-10-09:
 // 31 finished clips reported failed with "tile menu has no Download item. It offered: Delete"):
 // - our OWN uploads (first/last frames, references - always named fm-<job>-...): an upload's tile shows up while it is
@@ -439,10 +492,7 @@ export async function freshMedia(page: Page, before: string[], kind?: MediaKind)
     },
     [TILE_ID_JS, ERROR_TILE] as [string, string],
   );
-  const ours = tiles.filter(
-    (t) => t.id && !before.includes(t.id) && !t.label.startsWith("fm-") && !t.busy && !t.failed && (!kind || t.kind === kind),
-  );
-  return [...new Set(ours.map((t) => t.id!))];
+  return pickFresh(tiles, before, kind);
 }
 
 async function waitForNewMedia(page: Page, before: string[], count: number, timeoutMs: number, job?: Job, kind?: MediaKind): Promise<string[]> {
@@ -474,11 +524,15 @@ async function waitForNewMedia(page: Page, before: string[], count: number, time
     if (!errors) continue;
     failures += errors;
     const reason = await errorReason(page);
+    // Only Flow's own words on every failed tile, with nothing finished beside them, count as "not charged".
+    const free = !fresh.length && errors >= count && (await saysNotCharged(page, errors));
+    const cost = free ? "Nothing was charged." : "Flow did not say whether it was charged: check the credit balance and flow_assets before running it again.";
     if (POLICY.test(reason)) {
       const hint = /prominent|public figure|celebrit/i.test(reason)
         ? " Flow thinks a face in this scene looks like a real, well-known person, usually one from an uploaded photo or a character made from one. Retrying will not change that: use a character drawn from a description (flow_character with `describe`) instead."
         : " Retrying the same prompt will not change that.";
-      throw new Error(`Flow refused this generation on policy grounds: "${reason}" Nothing was charged.${hint}`);
+      if (free && job) markNotCharged(job, "fix_input");
+      throw new Error(`Flow refused this generation on policy grounds: "${reason}" ${cost}${hint}`);
     }
     if (retriesLeft > 0) {
       retriesLeft--;
@@ -487,7 +541,8 @@ async function waitForNewMedia(page: Page, before: string[], count: number, time
       if (retried) continue;
     }
     if (fresh.length) return fresh;
-    throw new Error(`Flow failed this generation ${failures} time(s) ("${reason || "Sorry, this image/video failed to generate"}"). Nothing was charged. Try again later or reword the prompt.`);
+    if (free && job) markNotCharged(job);
+    throw new Error(`Flow failed this generation ${failures} time(s) ("${reason || "Sorry, this image/video failed to generate"}"). ${cost}${free ? " Try again later or reword the prompt." : ""}`);
   }
   throw new Error(`Timed out after ${Math.round(timeoutMs / 1000)}s waiting for Flow to finish.`);
 }
@@ -652,9 +707,9 @@ async function applySettings(page: Page, job: Job, direct = false): Promise<numb
   await pickRadio(page, `x${s.variants ?? 1}`);
   await pause(page, 600);
   const costText = await page.getByRole("link", { name: QUOTE_LINK }).first().innerText();
-  const cost = Number(costText.match(/\d+/)?.[0] ?? NaN);
+  const cost = parseCredits(costText);
   await closeSettings(page);
-  if (Number.isNaN(cost)) throw new Error(`Could not read the credit cost from Flow ("${costText}").`);
+  if (cost === null) throw new Error(`Could not read the credit cost from Flow ("${costText}"). Nothing was generated.`);
   return cost;
 }
 
@@ -1601,12 +1656,14 @@ export async function runGeneration(job: Job): Promise<string[]> {
     await useCommand(page, s.type === "image" ? "image" : framesMode ? "animate" : "video");
   }
 
-  job.credits = await applySettings(page, job, direct);
-  if (job.credits > s.max_credits) {
+  const quote = await applySettings(page, job, direct);
+  job.credits = job.quoted_credits = quote;
+  if (quote > s.max_credits) {
     throw new Error(
-      `Flow quotes ${job.credits} credits for this scene, above max_credits=${s.max_credits}. Nothing was generated. Raise max_credits or pick a cheaper model/duration/variants.`,
+      `Flow quotes ${quote} credits for this scene, above max_credits=${s.max_credits}. Nothing was generated. Raise max_credits or pick a cheaper model/duration/variants.`,
     );
   }
+  s.budget?.check(quote);
 
   if (s.first_frame) {
     await attachAsset(page, page.getByRole("button", { name: "Start", exact: true }), await upload(s.first_frame, "start"));
@@ -1629,22 +1686,31 @@ export async function runGeneration(job: Job): Promise<string[]> {
   if (!(await start.isEnabled())) throw new Error("Flow's Start generation button is disabled; the prompt or inputs were not accepted.");
   await scrollToTop(page);
   const before = await mediaIds(page);
+  markSubmitted(job, quote);
   await start.click();
 
   const variants = s.variants ?? 1;
   const fresh = await waitForNewMedia(page, before, variants, s.type === "image" ? IMAGE_TIMEOUT_MS : VIDEO_TIMEOUT_MS, job, s.type === "image" ? "image" : "video");
   job.progress = undefined;
+  job.phase = "downloading";
 
   mkdirSync(s.output_dir, { recursive: true });
   const files: string[] = [];
+  const unrenamed = new Set<string>();
   for (const [i, id] of fresh.entries()) {
     const label = fresh.length > 1 ? `${s.file_stem}-v${i + 1}` : s.file_stem;
     // Flow names clips itself and reuses those names, so two takes of one scene come back identically titled and
     // neither can be found by name afterwards. Renaming each finished tile to the scene's own file stem makes every
     // later lookup - download, continue, assemble - unambiguous. Best effort: a failed rename must not lose the clip.
+    // Two takes can share one title; if the first could not be renamed, the title still points at it, not at this one.
+    if (id.startsWith("title:") && unrenamed.has(id)) {
+      job.note = [job.note, `take ${i + 1} has the same title as an earlier take ("${id.slice(6)}") and was not downloaded: it is in Flow`].filter(Boolean).join(" · ");
+      continue;
+    }
     const newTitle = `${basename(s.output_dir)}-${label}`;
     const renamed = await renameTile(page, mediaTile(page, id), newTitle).catch(() => false);
     if (renamed) job.note = [job.note, `renamed in Flow to ${newTitle}`].filter(Boolean).join(" · ");
+    if (!renamed) unrenamed.add(id);
     await pause(page, 800);
     const stem = join(s.output_dir, label);
     // A video at rest has no media id, so it is tracked by its title - which the rename just changed. Looking for the
@@ -2105,6 +2171,7 @@ export async function runEdit(job: Job): Promise<string[]> {
   await pause(page, 600);
   const start = page.getByRole("button", { name: "Start generation" });
   if (!(await start.isEnabled())) throw new Error("Flow did not accept the edit prompt (Start generation stayed disabled).");
+  markSubmitted(job);
   await start.click();
 
   // Progress shows as "NN% <prompt>" inside the edit view and disappears when the edit is ready.
@@ -2126,11 +2193,13 @@ export async function runEdit(job: Job): Promise<string[]> {
   await page.getByRole("button", { name: "Back button to go to previous page" }).click();
   await pause(page, 2500);
   await ensureProjectGrid(page);
-  const fresh = await waitForNewMedia(page, before, 1, 90_000, undefined, "video");
+  const fresh = await waitForNewMedia(page, before, 1, 90_000, job, "video");
+  job.progress = undefined;
+  job.phase = "downloading";
   mkdirSync(s.output_dir, { recursive: true });
   const saved = await downloadMedia(page, fresh[0], join(s.output_dir, s.file_stem), s.download_quality);
   const after = await readCredits(page).catch(() => undefined);
-  if (balance !== undefined && after !== undefined) job.credits = balance - after;
+  recordSpent(job, balance, after);
   return saved;
 }
 
@@ -2196,8 +2265,8 @@ export async function runExtend(job: Job): Promise<string[]> {
   await page.keyboard.press("Home");
   for (let i = 0; i < seconds - min; i++) await page.keyboard.press("ArrowRight");
   await pause(page, 500);
-  const quote = await page.getByRole("link", { name: /^\d[\d,]*\s+credits?$/ }).first().innerText();
-  const cost = Number(quote.match(/\d+/)?.[0] ?? NaN);
+  const quote = await page.getByRole("link", { name: QUOTE_LINK }).first().innerText();
+  const cost = parseCredits(quote);
   const landed = Number(await slider.inputValue());
   await closePopover();
   await pause(page, 400);
@@ -2205,11 +2274,15 @@ export async function runExtend(job: Job): Promise<string[]> {
     await leave();
     throw new Error(`Flow's Extend Length slider did not land on ${seconds} s (it shows ${landed} s). Nothing was generated.`);
   }
-  if (Number.isNaN(cost) || cost > s.max_credits) {
+  if (cost === null) {
+    await leave();
+    throw new Error(`Could not read the credit cost from Flow ("${quote}"). Nothing was generated.`);
+  }
+  job.credits = job.quoted_credits = cost;
+  if (cost > s.max_credits) {
     await leave();
     throw new Error(`Flow quotes ${quote} for this extension, above max_credits=${s.max_credits}. Nothing was generated. Raise max_credits or extend by fewer seconds.`);
   }
-  job.credits = cost;
 
   await box.click();
   await page.keyboard.type(s.prompt.replace(/\s*\n+\s*/g, " ").trim(), { delay: 8 });
@@ -2219,6 +2292,7 @@ export async function runExtend(job: Job): Promise<string[]> {
     await leave();
     throw new Error("Flow did not accept the extension prompt (Start generation stayed disabled). Nothing was generated.");
   }
+  markSubmitted(job, cost);
   await start.click();
 
   // While it renders the timeline clip carries the class `is-extend-generating` and the view shows "NN%".
@@ -2250,6 +2324,7 @@ export async function runExtend(job: Job): Promise<string[]> {
 
   await page.getByRole("button", { name: "Back button to go to previous page" }).click();
   await pause(page, 2500);
+  job.phase = "downloading";
   mkdirSync(s.output_dir, { recursive: true });
   return downloadAsset(found.name, join(s.output_dir, s.file_stem), s.download_quality ?? "original");
 }
@@ -2489,6 +2564,7 @@ async function agentRound(
   const start = page.getByRole("button", { name: "Start generation" });
   if (!(await start.isEnabled())) throw new Error("Flow's agent did not accept the script (Start generation stayed disabled).");
   const textBefore = new Set((await page.locator("body").innerText().catch(() => "")).split("\n").map((l) => l.trim()));
+  markSubmitted(job);
   await start.click();
 
   // The agent shows a Stop button while it works and "NN%" on every tile it is rendering.
@@ -2591,6 +2667,27 @@ async function agentRound(
   return { produced, timedOut, failedTiles };
 }
 
+// Texts of Flow's own that read like a question but are only prompt-box placeholders.
+const PLACEHOLDER = /^(what(’|')s next|what happens next|what do you want to (create|change))\?$/i;
+const QUESTION = /would you (like|prefer)|(which|what) (one )?(do|would|should) (you|i)\b|which you prefer|do you want|should i\b|\?$/i;
+
+// Whether Flow's agent has stopped to ask us something: a question that was not on the page before we sent the prompt,
+// is not our own prompt echoed back (it names I2V/R2V, and its dialogue may hold a question), while nothing is running.
+export function isContinuationQuestion(textNow: string, textBefore: string, ownPrompt: string, busy: boolean): boolean {
+  if (busy) return false;
+  const flat = (t: string) => t.replace(/\s+/g, " ").trim();
+  const own = flat(ownPrompt);
+  const seen = new Set(textBefore.split("\n").map(flat));
+  return textNow
+    .split("\n")
+    .map(flat)
+    .filter((l) => l && !seen.has(l))
+    .map((l) => (own ? flat(l.split(own).join(" ")) : l))
+    // A long prompt is shown cut short ("..."), so compare without the dots.
+    .filter((l) => l && !own.includes(l.replace(/\s*(…|\.{3})$/, "")) && !PLACEHOLDER.test(l))
+    .some((l) => QUESTION.test(l));
+}
+
 // Hands a whole multi-scene script to Flow's own agent, which generates every image in parallel (seconds instead
 // of one paced job per scene). Scenes the agent drops are asked for again, then re-run one by one as a last resort.
 // Continues a clip from its own last frame WITH characters still attached - the combination the composer refuses.
@@ -2656,24 +2753,30 @@ export async function runContinue(job: Job): Promise<string[]> {
     // Naming the tool settles it in one go. Flow offers first-frame animation (I2V), which continues an image exactly
     // but ignores other references, or reference-to-video (R2V), which honours a character but only approximates the
     // frame. Left unsaid, the agent stops mid-run and asks - which stalls an unattended job.
-    await typePrompt(
-      page,
+    const sent =
       (exact
         ? `Use I2V, Flow's first frame animation tool. The attached frame is the FIRST FRAME of this clip: begin exactly ` +
           `on it, with the same framing, lighting, colours, wardrobe and set, and continue from there with no cut, as an ` +
           `unbroken continuation of the shot it came from. Do not use any other reference.`
         : `Use R2V, reference-to-video, with the attached frame and ${cast || "the attached reference"} both as references, ` +
           `so the look and the person stay consistent through the clip. Open as close to the attached frame as you can.`) +
-        ` ${s.prompt}`,
-    );
+      ` ${s.prompt}`;
+    await typePrompt(page, sent);
     const before = await mediaIds(page);
+    const bodyText = () => page.locator("body").innerText();
+    const textBefore = await bodyText();
+    const stop = page.getByRole("button", { name: "Stop", exact: true });
     job.progress = "generating";
+    markSubmitted(job);
     await page.getByRole("button", { name: "Start generation" }).click();
 
     // The agent sometimes still stops to ask which tool to use. Nobody is watching an unattended run, so answer it.
-    for (let i = 0; i < 12; i++) {
+    // Time it spends thinking (Stop showing) does not count towards the minute, up to four minutes in all.
+    for (let i = 0, idle = 0; i < 48 && idle < 12; i++) {
       await pause(page, 5000);
-      const asking = await page.evaluate(() => /Would you like to|which you prefer|I2V|R2V/i.test(document.body.innerText));
+      const busy = await stop.isVisible().catch(() => false);
+      if (!busy) idle++;
+      const asking = isContinuationQuestion(await bodyText(), textBefore, sent, busy);
       const working = await page.evaluate(() => /\d{1,3}%/.test(document.body.innerText));
       if (working) break;
       if (!asking) continue;
@@ -2691,10 +2794,11 @@ export async function runContinue(job: Job): Promise<string[]> {
 
     const fresh = await waitForNewMedia(page, before, 1, VIDEO_TIMEOUT_MS, job, "video");
     job.progress = undefined;
+    job.phase = "downloading";
     mkdirSync(s.output_dir, { recursive: true });
     const saved = await downloadMedia(page, fresh[0], join(s.output_dir, s.file_stem), s.download_quality);
     const after = await readCredits(page).catch(() => undefined);
-    if (balance !== undefined && after !== undefined) job.credits = balance - after;
+    recordSpent(job, balance, after);
     return saved;
   } finally {
     // Leave the composer the way the rest of the driver expects to find it. Order matters: the session panel has to go
@@ -2897,7 +3001,7 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
     .join(" · ");
   if (!files.length) throw new Error("No image could be generated for any scene. Open the Flow tab to see what Flow reported.");
 
-  if (balance !== undefined && left !== undefined) job.credits = balance - left;
+  recordSpent(job, balance, left);
   return files;
 }
 

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { z } from "zod";
@@ -9,16 +9,24 @@ import { extractFirstFrame, extractFrameAt, extractLastFrame } from "./chain.js"
 import { burnCaptions, captionedName, captionSetup, previewCaptions, transcribe } from "./captions.js";
 import { presenter } from "./presenter.js";
 import { CLASSIC_ASPECTS, IMAGE_ASPECTS, characterLook, createCharacter, createProject, downloadAsset, downloadCollection, trashAsset, editCharacter, getFlowState, listAssets, forgetCharacter, listCharacters, rememberCharacter, runAgentBatch, runContinue, runEdit, runExtend, runGeneration } from "./flow.js";
-import { JobQueue, type Job } from "./queue.js";
+import { CreditBudget, JobQueue, retryBlocked, type Job } from "./queue.js";
 import { BIN, COMPUTER, moveToBin } from "./platform.js";
 import { TECHNIQUES, techniqueById } from "./techniques.js";
 
 export const OUTPUT_ROOT = process.env.FLOW_MCP_OUTPUT ?? join(homedir(), "flow-mcp-out");
 const words = (s: string) => s.split(/[^a-z0-9]+/i).filter((w) => w.length > 3).map((w) => w.toLowerCase());
 
-export const projectDir = (project: string) => resolve(OUTPUT_ROOT, project.replace(/[^\w.-]+/g, "_"));
+// The folder a project's files go in, always one inside the films folder: "..", "." and "" would be the films folder's
+// parent or the films folder itself.
+export function projectDir(project: string): string {
+  const name = project.replace(/[^\w.-]+/g, "_");
+  const dir = resolve(OUTPUT_ROOT, name);
+  if (/^\.*$/.test(name) || dirname(dir) !== resolve(OUTPUT_ROOT)) throw new Error(`"${project}" is not a usable project name. Use letters, numbers, dashes or underscores.`);
+  return dir;
+}
 
-const sceneSchema = z.object({
+// Strict: a misspelled "max_credit" used to be dropped without a word, and the scene ran on the default cap.
+const sceneSchema = z.strictObject({
   prompt: z.string().min(1).describe("Full English prompt for one clip: action, shot and camera move, location, style, light, sound."),
   type: z.enum(["video", "image"]).default("video"),
   model: z
@@ -132,13 +140,17 @@ export const shapes = {
     // A cap given once for the whole call used to be dropped without a word (unknown key), and every scene ran on the
     // default 25: two "quote only" test clips with max_credits 0 were generated and charged (2026-12-16).
     max_credits: z.number().int().min(0).optional().describe("Safety cap for every scene that does not set its own (default 25). 0 = quote only, nothing is generated."),
+    max_total_credits: z.number().int().min(0).optional().describe("Spending cap for the whole call: every submitted scene uses up its quote, and a scene that no longer fits (or whose quote cannot be read) is not started. Forced retries of these scenes count against it too."),
   },
   wait: {
     job_ids: z.array(z.string()).optional().describe("Job ids from a queued call, or the task_id of a call that answered still_working. Default: every queued job."),
     timeout_seconds: z.number().int().min(5).max(900).default(40).describe("An MCP call returns after at most 40 s whatever this says, so call again until finished is true."),
   },
   cancel: { job_id: z.string() },
-  retry: { job_ids: z.array(z.string()).optional().describe("Jobs to re-queue. Default: every failed job.") },
+  retry: {
+    job_ids: z.array(z.string()).optional().describe("Jobs to re-queue. Default: every failed job that is safe to run again; the others are listed under skipped."),
+    force: z.boolean().default(false).describe("Run the named job_ids again even though they were already submitted and may have been charged. Only after flow_assets shows the result is not in Flow, or when the user wants another paid take. Ignored without job_ids."),
+  },
   assets: { kind: z.enum(["image", "video", "scene"]).optional() },
   download: {
     project: z.string().min(1).describe("Local folder name under the output root."),
@@ -304,7 +316,7 @@ export const shapes = {
     download_quality: z.enum(["original", "upscaled"]).optional(),
     references: z
       .array(
-        z.object({
+        z.strictObject({
           image: z.string().min(1).describe("Absolute image path, or 'asset:<title>' for an image or character already in the Flow project."),
           name: z.string().min(1).max(40).describe("Short name the scenes use for it, e.g. 'Ines' or 'the station'."),
           kind: z
@@ -437,9 +449,19 @@ export const shapes = {
   techniques: { category: z.enum(["camera", "product", "transition", "image"]).optional() },
 };
 
+// The tools that can spend credits refuse unknown options, so a typo fails loudly instead of losing a safety cap.
+export const strictInputs = {
+  generate: z.strictObject(shapes.generate),
+  agent: z.strictObject(shapes.agent),
+  edit: z.strictObject(shapes.edit),
+  extend: z.strictObject(shapes.extend),
+  continue_shot: z.strictObject(shapes.continue_shot),
+  retry: z.strictObject(shapes.retry),
+};
+
 type Args<K extends keyof typeof shapes> = z.infer<z.ZodObject<(typeof shapes)[K]>>;
 
-export const jobView = ({ id, status, params, files, attempts, credits, progress, note, error, failed_scenes }: Job) => ({
+export const jobView = ({ id, status, params, files, attempts, credits, quoted_credits, spent_credits, phase, submitted, charged, next_action, progress, note, error, failed_scenes }: Job) => ({
   id,
   status,
   project: params.output_dir,
@@ -447,6 +469,12 @@ export const jobView = ({ id, status, params, files, attempts, credits, progress
   prompt: params.prompt,
   attempts,
   credits,
+  quoted_credits,
+  spent_credits,
+  phase,
+  submitted,
+  charged,
+  next_action,
   progress,
   files,
   note,
@@ -541,7 +569,7 @@ export class LocalCore implements Core {
     return { flow, pacing: this.queue.pausedReason, output_root: OUTPUT_ROOT, jobs: this.queue.list().map(jobView) };
   }
 
-  async generate({ project, scenes, max_credits }: Args<"generate">) {
+  async generate({ project, scenes, max_credits, max_total_credits }: Args<"generate">) {
     const invalid = scenes.findIndex((s, i) => s.chain_previous && (i === 0 || s.first_frame || s.type === "image"));
     if (invalid >= 0) {
       throw new Error(`Scene ${invalid + 1}: chain_previous needs a preceding video scene in the same call and cannot be combined with first_frame.`);
@@ -565,6 +593,7 @@ export class LocalCore implements Core {
     const queued = this.queue.list().filter((j) => j.params.output_dir === output_dir).map((j) => Number(j.params.file_stem.match(/\d+/)?.[0] ?? 0));
     const offset = Math.max(0, ...onDisk, ...queued);
     const jobs: Job[] = [];
+    const budget = max_total_credits === undefined ? undefined : new CreditBudget(max_total_credits);
     for (const [i, { chain_previous, reference_previous, technique, outfit, on_screen_text, ...scene }] of scenes.entries()) {
       const phrase = technique ? techniqueById(technique)!.phrase : "";
       // A referenced character must come out identical, not merely similar, so the scene says so explicitly. The
@@ -595,6 +624,7 @@ export class LocalCore implements Core {
         this.queue.add({
           ...scene,
           max_credits: scene.max_credits ?? max_credits ?? 25,
+          budget,
           prompt: `${textFirst}${scene.prompt.trim().replace(/\.?$/, ".")}${phrase ? ` ${phrase}` : ""}${lock}${inherit}${textLast}`,
           chain_from: chain_previous ? jobs[i - 1].id : undefined,
           reference_from: reference_previous ? jobs[i - 1].id : undefined,
@@ -626,10 +656,31 @@ export class LocalCore implements Core {
     return jobView(job);
   }
 
-  async retry({ job_ids }: Args<"retry">) {
+  async retry({ job_ids, force }: Args<"retry">) {
     const ids = job_ids ?? this.queue.list().filter((j) => j.status === "failed" || j.failed_scenes?.length).map((j) => j.id);
     const jobs: Job[] = [];
+    const skipped: { id: string; reason: string }[] = [];
+    // The failed images of a finished batch are free and known to be missing, so only a batch that did cost something
+    // is held back.
+    const blockedBy = (j: Job) => (j.status === "done" && j.charged !== "yes" ? undefined : retryBlocked(j));
+    const reasonFor = (id: string): string | undefined => {
+      const job = this.queue.get(id);
+      if (!job) return "no such job";
+      if (job.status !== "failed" && job.status !== "cancelled" && !(job.status === "done" && job.failed_scenes?.length)) return `nothing to retry: it is ${job.status}`;
+      return force && job_ids ? undefined : blockedBy(job);
+    };
+    // Jobs named by hand: refuse before any of them is queued, so half a list never runs.
+    const unsafe = (job_ids ?? []).filter((id) => {
+      const job = this.queue.get(id);
+      return !force && job && (job.status === "failed" || job.status === "cancelled" || job.failed_scenes?.length) && blockedBy(job);
+    });
+    if (unsafe.length) throw new Error(`${unsafe.map((id) => reasonFor(id)).join(" ")} Nothing was queued.`);
     for (const id of ids) {
+      const reason = reasonFor(id);
+      if (reason) {
+        skipped.push({ id, reason });
+        continue;
+      }
       const job = this.queue.get(id);
       const p = job?.params;
       if (job?.failed_scenes?.length && p?.agent_scenes && job.status === "done") {
@@ -651,11 +702,11 @@ export class LocalCore implements Core {
         );
         continue;
       }
-      const again = this.queue.retry(id);
+      const again = this.queue.retry(id, force);
       if (again) jobs.push(again);
     }
-    if (!jobs.length) throw new Error("Nothing to retry: no failed jobs, and no batch with failed images.");
-    return { jobs: jobs.map(jobView) };
+    if (!jobs.length && !skipped.length) throw new Error("Nothing to retry: no failed jobs, and no batch with failed images.");
+    return { retried: jobs.map((j) => j.id), skipped, jobs: jobs.map(jobView) };
   }
 
   async assets({ kind }: Args<"assets">) {
@@ -872,11 +923,34 @@ export async function voicesHere() {
   return { kokoro: KOKORO_VOICES, kokoro_ready: kokoroReady(), kokoro_mb: KOKORO_MB, gemini: GEMINI_VOICES, gemini_ready: Boolean(geminiKey()), place };
 }
 
-export async function narrateHere({ project, text, voice, engine, speed, style }: Args<"narrate">) {
-  const output_dir = projectDir(project);
+// Takes the next free narration-NN by creating it ("wx" fails if it exists), so two takes recorded at once, even in two
+// processes, never write to the same file.
+export function reserveNarration(dir: string, from?: number): string {
+  let n = from ?? Math.max(0, ...readdirSync(dir).map((f) => Number(f.match(/^narration-(\d+)/)?.[1] ?? 0))) + 1;
+  for (; ; n++) {
+    const target = join(dir, `narration-${String(n).padStart(2, "0")}.m4a`);
+    try {
+      closeSync(openSync(target, "wx"));
+      return target;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    }
+  }
+}
+
+export async function narrateHere(a: Args<"narrate">) {
+  const output_dir = projectDir(a.project);
   mkdirSync(output_dir, { recursive: true });
-  const taken = readdirSync(output_dir).map((f) => Number(f.match(/^narration-(\d+)/)?.[1] ?? 0));
-  const target = join(output_dir, `narration-${String(Math.max(0, ...taken) + 1).padStart(2, "0")}.m4a`);
+  const target = reserveNarration(output_dir);
+  try {
+    return await recordNarration(a, output_dir, target);
+  } catch (err) {
+    rmSync(target, { force: true });
+    throw err;
+  }
+}
+
+async function recordNarration({ text, voice, engine, speed, style }: Args<"narrate">, output_dir: string, target: string) {
   const line = text.trim();
   if (engine === "kokoro") {
     const v = voice ?? KOKORO_DEFAULT_VOICE;
